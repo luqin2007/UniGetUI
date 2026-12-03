@@ -1,7 +1,7 @@
 {
-  "upstreamTag": "v2026.3.4",
-  "merged": true,
-  "conflicts": "",
+  "upstreamTag": "v2026.3.6",
+  "merged": false,
+  "conflicts": "src/UniGetUI.Avalonia/Infrastructure/AppExtensions.cs,src/UniGetUI.Avalonia/Views/MainWindow.axaml.cs,src/UniGetUI.Core.Settings/SettingsEngine_Names.cs,src/UniGetUI.Interface.Enums/Enums.cs",
   "issueUrl": "",
-  "updatedAt": "2026-12-01T22:15:21Z"
+  "updatedAt": "2026-12-03T03:27:23Z"
 }
