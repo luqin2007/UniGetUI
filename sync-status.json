@@ -3,5 +3,5 @@
   "merged": false,
   "conflicts": "src/UniGetUI.Avalonia/Infrastructure/AppExtensions.cs,src/UniGetUI.Avalonia/Views/MainWindow.axaml.cs,src/UniGetUI.Core.Settings/SettingsEngine_Names.cs,src/UniGetUI.Interface.Enums/Enums.cs",
   "issueUrl": "",
-  "updatedAt": "2026-12-11T20:29:00Z"
+  "updatedAt": "2026-12-12T19:18:17Z"
 }
