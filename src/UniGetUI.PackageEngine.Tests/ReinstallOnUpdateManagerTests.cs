@@ -2,6 +2,7 @@ using UniGetUI.Core.SettingsEngine;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.AptManager;
+using UniGetUI.PackageEngine.Managers.AurManager;
 using UniGetUI.PackageEngine.Managers.BunManager;
 using UniGetUI.PackageEngine.Managers.CargoManager;
 using UniGetUI.PackageEngine.Managers.DnfManager;
@@ -9,10 +10,12 @@ using UniGetUI.PackageEngine.Managers.DotNetManager;
 using UniGetUI.PackageEngine.Managers.FlatpakManager;
 using UniGetUI.PackageEngine.Managers.HomebrewManager;
 using UniGetUI.PackageEngine.Managers.MacPkgManager;
+using UniGetUI.PackageEngine.Managers.MacPortsManager;
 using UniGetUI.PackageEngine.Managers.NpmManager;
 using UniGetUI.PackageEngine.Managers.PacmanManager;
 using UniGetUI.PackageEngine.Managers.PipManager;
 using UniGetUI.PackageEngine.Managers.SnapManager;
+using UniGetUI.PackageEngine.Managers.UvManager;
 using UniGetUI.PackageEngine.Managers.VcpkgManager;
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.Serializable;
@@ -20,6 +23,7 @@ using UniGetUI.PackageEngine.Structs;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Builders;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.ChocolateyManager;
+using UniGetUI.PackageEngine.Managers.MicrosoftStoreManager;
 using UniGetUI.PackageEngine.Managers.PowerShell7Manager;
 using UniGetUI.PackageEngine.Managers.PowerShellManager;
 using UniGetUI.PackageEngine.Managers.ScoopManager;
@@ -41,6 +45,7 @@ public class ReinstallOnUpdateManagerTests
             { nameof(DotNet), true },
             { nameof(Homebrew), true },
             { nameof(Pacman), true },
+            { nameof(Aur), false },
             { nameof(Flatpak), false },
             { nameof(Cargo), false },
             { nameof(Vcpkg), false },
@@ -48,9 +53,12 @@ public class ReinstallOnUpdateManagerTests
             { nameof(Dnf), false },
             { nameof(Snap), false },
             { nameof(MacPkg), false },
+            { nameof(Uv), false },
+            { nameof(MacPorts), false },
         };
 #if WINDOWS
         data.Add(nameof(WinGet), true);
+        data.Add(nameof(MicrosoftStore), false);
         data.Add(nameof(Scoop), true);
         data.Add(nameof(Chocolatey), true);
         data.Add(nameof(WinInstaller), true);
@@ -69,6 +77,7 @@ public class ReinstallOnUpdateManagerTests
             nameof(DotNet) => new DotNet(),
             nameof(Homebrew) => new Homebrew(),
             nameof(Pacman) => new Pacman(),
+            nameof(Aur) => new Aur(),
             nameof(Flatpak) => new Flatpak(),
             nameof(Cargo) => new Cargo(),
             nameof(Vcpkg) => new Vcpkg(),
@@ -76,8 +85,11 @@ public class ReinstallOnUpdateManagerTests
             nameof(Dnf) => new Dnf(),
             nameof(Snap) => new Snap(),
             nameof(MacPkg) => new MacPkg(),
+            nameof(Uv) => new Uv(),
+            nameof(MacPorts) => new MacPorts(),
 #if WINDOWS
             nameof(WinGet) => new WinGet(),
+            nameof(MicrosoftStore) => new MicrosoftStore(),
             nameof(Scoop) => new Scoop(),
             nameof(Chocolatey) => new Chocolatey(),
             nameof(WinInstaller) => new WinInstaller(),

@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using UniGetUI.Interface.Enums;
 using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.ManagerClasses.Manager;
 using UniGetUI.PackageEngine.Managers.BunManager;
 using UniGetUI.PackageEngine.PackageClasses;
@@ -21,6 +22,41 @@ public sealed class BunManagerTests
     private sealed class TestableBun : Bun
     {
         public IReadOnlyList<Package> GetAvailableUpdatesUnsafe() => base.GetAvailableUpdates_UnSafe();
+    }
+
+    [Theory]
+    [InlineData(0, "", null, false)]
+    [InlineData(1, "error: missing lockfile", null, false)]
+    [InlineData(1, "error: access denied", null, true)]
+    [InlineData(17, "error: missing lockfile", null, true)]
+    [InlineData(1, "error: missing lockfile", "bun.lock", true)]
+    [InlineData(1, "error: missing lockfile", "bun.lockb", true)]
+    public void ListingOnlyAcceptsTheExpectedMissingLockfileFailure(
+        int exitCode, string error, string? lockfile, bool failed)
+    {
+        string directory = Path.Combine(AppContext.BaseDirectory, nameof(BunManagerTests), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            if (lockfile is not null)
+                File.WriteAllText(Path.Combine(directory, lockfile), "");
+            var manager = new Bun();
+            List<Exception> failures = [];
+
+            using (PackageListingScope.TrackFailures(failures.Add))
+                manager.ThrowIfListingFailed(exitCode, error, directory);
+            Assert.Equal(failed ? 1 : 0, failures.Count);
+
+            using var scope = PackageListingScope.EnterListingOnly();
+            if (failed)
+                Assert.Throws<InvalidOperationException>(() => manager.ThrowIfListingFailed(exitCode, error, directory));
+            else
+                manager.ThrowIfListingFailed(exitCode, error, directory);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     /// <summary>
@@ -275,6 +311,31 @@ public sealed class BunManagerTests
         Assert.Equal("2.5.3", packageList[1].VersionString);
     }
 
+    [Fact]
+    public void ParseInstalledPackagesPlacesModulesInTheGlobalDirectory()
+    {
+        var manager = new Bun();
+        const string globalDir = @"C:\Users\someone\.bun\install\global";
+        var output = """
+            ├── @scope/package@1.0.0
+            └── typescript@5.7.3
+            """;
+
+        var packages = Bun.ParseInstalledPackages(output, manager.DefaultSource, manager,
+            new OverridenInstallationOptions(PackageScope.Global), globalDir);
+
+        Assert.Equal(
+            [
+                globalDir + @"\node_modules\@scope\package",
+                globalDir + @"\node_modules\typescript",
+            ],
+            packages.Select(package => package.InstallLocation));
+        Assert.Null(Bun.ModuleLocation(globalDir, "../outside"));
+        Assert.Null(Bun.ModuleLocation(globalDir, "@scope/.."));
+        Assert.Null(Bun.ModuleLocation(globalDir, "a/b/c"));
+        Assert.Null(Bun.ModuleLocation(@"\\server\share\global", "typescript"));
+    }
+
     /// <summary>
     /// Tests that invalid or malformed tree lines are skipped during parsing.
     /// </summary>
@@ -515,6 +576,50 @@ public sealed class BunManagerTests
     /// <summary>
     /// Tests OperationHelper returns Failure for non-zero exit code.
     /// </summary>
+    [Theory]
+    [InlineData(OperationType.Install, "Blocked 1 postinstall. Run `bun pm -g untrusted` for details.")]
+    [InlineData(OperationType.Update, "Blocked 2 postinstalls. Run `bun pm untrusted` for details.")]
+    public void OperationHelperFailsWhenPostinstallsWereBlocked(OperationType operation, string blockedLine)
+    {
+        var manager = new Bun();
+        var package = new PackageBuilder().WithManager(manager).WithId("frida").WithName("frida").Build();
+        string[] output =
+        [
+            "bun add v1.4.4 (38afee6c8)",
+            "Resolving dependencies",
+            "Resolved, downloaded and extracted [164]",
+            "Saved lockfile",
+            "installed frida@17.30.0",
+            "41 packages installed [3.37s]",
+            blockedLine,
+        ];
+
+        Assert.Equal(OperationVeredict.Failure, manager.OperationHelper.GetResult(package, operation, output, 0));
+        Assert.True(manager.OperationHelper.FailedOperationChangedPackage(package, operation, output, 0));
+        Assert.Contains("frida", manager.OperationHelper.GetFailureExplanation(package, operation, output, 0));
+        Assert.Equal(
+            OperationVeredict.Success,
+            manager.OperationHelper.GetResult(package, OperationType.Uninstall, output, 0)
+        );
+    }
+
+    [Fact]
+    public void OperationHelperSucceedsWithoutBlockedPostinstalls()
+    {
+        var manager = new Bun();
+        var package = new PackageBuilder().WithManager(manager).WithId("is-number").Build();
+        string[] output =
+        [
+            "bun add v1.4.4 (38afee6c8)",
+            "installed is-number@7.0.0",
+            "1 package installed [241.00ms]",
+        ];
+
+        Assert.Equal(OperationVeredict.Success, manager.OperationHelper.GetResult(package, OperationType.Install, output, 0));
+        Assert.False(manager.OperationHelper.FailedOperationChangedPackage(package, OperationType.Install, output, 0));
+        Assert.Null(manager.OperationHelper.GetFailureExplanation(package, OperationType.Install, output, 0));
+    }
+
     [Fact]
     public void OperationHelperReturnsFailureForNonZeroExitCode()
     {

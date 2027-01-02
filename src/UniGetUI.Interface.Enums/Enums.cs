@@ -95,8 +95,10 @@ namespace UniGetUI.Interface.Enums
         Extensions = '\uE94B',
         Skills = '\uE94C',
         Xcode = '\uE94D',
+        Drivers = '\uE94E',
+        Uv = '\uE94F',
         // [CustomChannels] 自定义渠道扩展图标（映射到 Assets/Symbols/Sources.svg）
-        CustomChannels = '\uE94E',
+        CustomChannels = '\uE950',
     }
 
     public class NotificationArguments

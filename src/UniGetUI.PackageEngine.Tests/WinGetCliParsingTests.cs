@@ -2,11 +2,13 @@
 using UniGetUI.Core.Data;
 using UniGetUI.PackageEngine.Classes.Manager;
 using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.WingetManager;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Assertions;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Builders;
+using UniGetUI.PackageEngine.Tests.Infrastructure.Helpers;
 
 namespace UniGetUI.PackageEngine.Tests;
 
@@ -169,6 +171,67 @@ public sealed class WinGetCliParsingTests : IDisposable
         Assert.Equal(expected, NativeWinGetHelper.IsNewerVersion(new WinGet(), installed, newest));
     }
 
+    [Theory]
+    [InlineData("Audacity.Audacity", "Audacity.Audacity", true)]
+    [InlineData("SlackTechnologies.Slack", "slacktechnologies.slack", true)]
+    [InlineData("XP9KHM4BK9FZ7Q", "Microsoft.VisualStudioCode", false)]
+    [InlineData("XPDBVSS44R0L9H", "Notion.Notion", false)]
+    [InlineData("XP9KHM4BK9FZ7Q", null, false)]
+    [InlineData("", "", false)]
+    public void AnUpdateThatNeedsAReinstallIsOnlyListedWhenItsNewestVersionIsOfTheListedPackage(
+        string listedId,
+        string? newestId,
+        bool expected
+    )
+    {
+        Assert.Equal(expected, NativeWinGetHelper.IsSamePackage(listedId, newestId));
+    }
+
+    [Theory]
+    [InlineData("Ubisoft.Connect", "winget", "Ubisoft.Connect", "winget", true)]
+    [InlineData("Ubisoft.Connect", "winget", "ubisoft.connect", "WinGet", true)]
+    [InlineData("XPDP2QW12DFSFK", "winget", "Ubisoft.Connect", "winget", false)]
+    [InlineData("Ubisoft.Connect", "winget", "Ubisoft.Connect", "msstore", false)]
+    [InlineData("Ubisoft.Connect", "winget", null, "winget", false)]
+    [InlineData("Ubisoft.Connect", "winget", "Ubisoft.Connect", null, false)]
+    public void AReinstallTargetMustBeTheListedPackageOnItsOwnSource(
+        string listedId,
+        string sourceName,
+        string? targetId,
+        string? targetCatalog,
+        bool expected
+    )
+    {
+        Assert.Equal(expected, NativePackageHandler.IsExactTarget(listedId, sourceName, targetId, targetCatalog));
+    }
+
+    [Theory]
+    [InlineData("machine", Microsoft.Management.Deployment.PackageInstallScope.System)]
+    [InlineData("user", Microsoft.Management.Deployment.PackageInstallScope.User)]
+    [InlineData("", Microsoft.Management.Deployment.PackageInstallScope.Any)]
+    [InlineData(null, Microsoft.Management.Deployment.PackageInstallScope.Any)]
+    public void ReinstallChecksMapTheScopeTheInstallCommandUses(
+        string? scope,
+        Microsoft.Management.Deployment.PackageInstallScope expected
+    )
+    {
+        Assert.Equal(expected, NativePackageHandler.ToInstallScope(scope));
+    }
+
+    [Theory]
+    [InlineData("x86", Windows.System.ProcessorArchitecture.X86)]
+    [InlineData("x64", Windows.System.ProcessorArchitecture.X64)]
+    [InlineData("arm64", Windows.System.ProcessorArchitecture.Arm64)]
+    [InlineData(null, null)]
+    [InlineData("neutral", null)]
+    public void ReinstallChecksMapTheArchitectureTheInstallCommandUses(
+        string? architecture,
+        Windows.System.ProcessorArchitecture? expected
+    )
+    {
+        Assert.Equal(expected, NativePackageHandler.ToProcessorArchitecture(architecture));
+    }
+
     private const string ViberPublisher = "2010-2026 Viber Media S.a.r.l";
 
     [Theory]
@@ -250,6 +313,35 @@ public sealed class WinGetCliParsingTests : IDisposable
         Assert.Equal("winget", packages[0].Source.Name);
         Assert.Same(manager.LocalPcSource, packages[2].Source);
         Assert.Same(manager.MicrosoftStoreSource, packages[3].Source);
+    }
+
+    [Fact]
+    public void ParseAvailableUpdatesKeepsARefusedUpdateHiddenWhenTheInstalledVersionIsUnknown()
+    {
+        var manager = new WinGet();
+        var refused = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Fabrikam.Refused")
+            .WithVersion("Unknown")
+            .WithNewVersion("2.0.0")
+            .Build();
+        string[] listing = Lines(
+            """
+            Name    Id               Version Available Source
+            --------------------------------------------------
+            Refused Fabrikam.Refused Unknown 2.0.0     winget
+            Other   Fabrikam.Other   Unknown 2.0.0     winget
+            """
+        );
+
+        Assert.Equal(2, WinGetCliHelper.ParseAvailableUpdates(manager, listing).Count);
+
+        manager.OperationHelper.GetResult(refused, OperationType.Update, [], unchecked((int)0x8A150114));
+
+        IReadOnlyList<Package> relisted = WinGetCliHelper.ParseAvailableUpdates(manager, listing);
+        Assert.Single(relisted);
+        Assert.Equal("Fabrikam.Other", relisted[0].Id);
+        Assert.Single(WinGetCliHelper.ParseAvailableUpdates(manager, listing));
     }
 
     [Fact]
@@ -497,6 +589,46 @@ public sealed class WinGetCliParsingTests : IDisposable
         );
 
         Assert.Equal(["msstore", "winget", "Private Feed"], names);
+    }
+
+    [Fact]
+    public void BrowseSearchUsesExportedSourcesWhenTheExportSucceeds()
+    {
+        var manager = new WinGet();
+        IManagerSource exported = manager.SourcesHelper.Factory.GetSourceOrDefault("Winget-Repo");
+        bool askedForKnownSources = false;
+
+        IReadOnlyList<IManagerSource> sources = WinGetCliHelper.ChooseBrowseSources(
+            0,
+            [exported],
+            () =>
+            {
+                askedForKnownSources = true;
+                return [];
+            }
+        );
+
+        Assert.Equal([exported], sources);
+        Assert.False(askedForKnownSources);
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0xC000001D), 1)]
+    [InlineData(unchecked((int)0x8A15000F), 0)]
+    [InlineData(0, 0)]
+    public void BrowseSearchFallsBackToKnownSourcesWhenTheExportFails(int exitCode, int exportedCount)
+    {
+        var manager = new WinGet();
+        IManagerSource known = manager.SourcesHelper.Factory.GetSourceOrDefault("Winget-Repo");
+        IManagerSource partial = manager.SourcesHelper.Factory.GetSourceOrDefault("winget");
+
+        IReadOnlyList<IManagerSource> sources = WinGetCliHelper.ChooseBrowseSources(
+            exitCode,
+            [.. Enumerable.Repeat(partial, exportedCount)],
+            () => [known]
+        );
+
+        Assert.Equal([known], sources);
     }
 
     [Fact]
@@ -1020,6 +1152,108 @@ public sealed class WinGetCliParsingTests : IDisposable
     public void IsSeparatorLineOnlyAcceptsDashRuns(string line, bool expected)
     {
         Assert.Equal(expected, WinGetTableLayout.IsSeparatorLine(line));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(unchecked((int)0x8A150014), false)]
+    [InlineData(unchecked((int)0x8A15000F), true)]
+    [InlineData(1, true)]
+    public void OnlyANoMatchExitIsASuccessfulListing(int exitCode, bool failed)
+    {
+        Assert.Equal(failed, WinGetCliHelper.IsListingFailure(exitCode));
+    }
+
+    [Fact]
+    public void AFailingWinGetCliListingIsAFailedListingRatherThanAnEmptyOne()
+    {
+        var helper = new WinGetCliHelper(
+            new WinGet(),
+            FailingCommandScript.Create(
+                _testRoot, unchecked((int)0x8A15000F), "data required by the source is missing",
+                "Name Id      Version Available Source",
+                "-------------------------------------",
+                "Git  Git.Git 2.45.0  2.46.0    winget")
+        );
+
+        Assert.Equal("Git.Git", Assert.Single(helper.GetInstalledPackages_UnSafe()).Id);
+        Assert.Equal("Git.Git", Assert.Single(helper.GetAvailableUpdates_UnSafe()).Id);
+        using var scope = UniGetUI.PackageEngine.Interfaces.PackageListingScope.EnterListingOnly();
+        Assert.Throws<InvalidOperationException>(helper.GetInstalledPackages_UnSafe);
+        Assert.Throws<InvalidOperationException>(helper.GetAvailableUpdates_UnSafe);
+    }
+
+    [Theory]
+    [InlineData("Failed when searching source: winget", false)]
+    [InlineData("Failed when opening source(s); try the 'source reset' command if the problem persists.", false)]
+    [InlineData("Failed in attempting to update the source: winget", true)]
+    [InlineData("Failed when searching source 'winget'; results will not be included: connection failed", true)]
+    public void AZeroExitSourceFailureKeepsPartialRowsButFailsListingOnly(string diagnostic, bool stderr)
+    {
+        string[] output =
+        [
+            "Name Id      Version Available Source",
+            "-------------------------------------",
+            "Git  Git.Git 2.45.0  2.46.0    winget",
+        ];
+        var helper = new WinGetCliHelper(
+            new WinGet(),
+            FailingCommandScript.Create(
+                _testRoot, 0, stderr ? diagnostic : "", stderr ? output : [diagnostic, .. output])
+        );
+        List<Exception> failures = [];
+
+        using var tracking = UniGetUI.PackageEngine.Interfaces.PackageListingScope.TrackFailures(failures.Add);
+        Assert.Equal("Git.Git", Assert.Single(helper.GetInstalledPackages_UnSafe()).Id);
+        var update = Assert.Single(helper.GetAvailableUpdates_UnSafe());
+        Assert.Equal("Git.Git", update.Id);
+        Assert.Equal("2.46.0", update.NewVersionString);
+        Assert.Equal(2, failures.Count);
+
+        using var scope = UniGetUI.PackageEngine.Interfaces.PackageListingScope.EnterListingOnly();
+        Assert.Throws<InvalidOperationException>(helper.GetInstalledPackages_UnSafe);
+        Assert.Throws<InvalidOperationException>(helper.GetAvailableUpdates_UnSafe);
+    }
+
+    [Theory]
+    [InlineData(0, "No applicable upgrade found.")]
+    [InlineData(0, "No installed package found matching input criteria.")]
+    [InlineData(unchecked((int)0x8A150014), "No installed package found matching input criteria.")]
+    public void AnEmptySuccessfulCliListingIsNotASourceFailure(int exitCode, string output)
+    {
+        var helper = new WinGetCliHelper(
+            new WinGet(),
+            FailingCommandScript.Create(_testRoot, exitCode, "", output)
+        );
+        List<Exception> failures = [];
+
+        using var tracking = UniGetUI.PackageEngine.Interfaces.PackageListingScope.TrackFailures(failures.Add);
+        using var scope = UniGetUI.PackageEngine.Interfaces.PackageListingScope.EnterListingOnly();
+        Assert.Empty(helper.GetInstalledPackages_UnSafe());
+        Assert.Empty(helper.GetAvailableUpdates_UnSafe());
+        Assert.Empty(failures);
+    }
+
+    [Fact]
+    public void ARecordThatFailsToParseKeepsOtherRowsNormallyButFailsListingOnly()
+    {
+        var manager = new WinGet();
+        string[] output =
+        [
+            "Name Id      Version",
+            "-------------------------",
+            "Git  Git.Git 2.45.0",
+            "Bad          1.0",
+            "Tool Tool.Id 2.0",
+        ];
+        List<Exception> failures = [];
+
+        using (UniGetUI.PackageEngine.Interfaces.PackageListingScope.TrackFailures(failures.Add))
+            Assert.Equal(["Git.Git", "Tool.Id"], WinGetCliHelper.ParseInstalledPackages(manager, output).Select(package => package.Id));
+        Assert.IsType<IndexOutOfRangeException>(Assert.Single(failures));
+
+        using var scope = UniGetUI.PackageEngine.Interfaces.PackageListingScope.EnterListingOnly();
+        Assert.Throws<IndexOutOfRangeException>(() => WinGetCliHelper.ParseInstalledPackages(manager, output));
     }
 }
 #endif

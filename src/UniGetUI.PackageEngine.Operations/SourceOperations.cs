@@ -40,8 +40,21 @@ namespace UniGetUI.PackageEngine.Operations
         /// </summary>
         protected abstract IReadOnlyList<string> GetSourceParameters();
 
+        protected override void PrepareProcessEnvironment() =>
+            Source.Manager.PrepareProcessEnvironment(process.StartInfo.Environment);
+
         protected sealed override void PrepareProcessStartInfo() =>
             PrepareSourceProcessStartInfo(GetSourceParameters());
+
+        protected override async Task<OperationVeredict> PerformOperation()
+        {
+            if (Source.Manager.IsReady() && Source.Manager.TryReloadMissingExecutable())
+            {
+                PrepareProcessStartInfo();
+            }
+
+            return await base.PerformOperation();
+        }
 
         protected override void ApplyRetryAction(string retryMode)
         {
@@ -107,6 +120,7 @@ namespace UniGetUI.PackageEngine.Operations
             {
                 if (
                     OperatingSystem.IsLinux()
+                    || OperatingSystem.IsMacOS()
                     || Settings.Get(Settings.K.DoCacheAdminRights)
                     || Settings.Get(Settings.K.DoCacheAdminRightsForBatches)
                 )

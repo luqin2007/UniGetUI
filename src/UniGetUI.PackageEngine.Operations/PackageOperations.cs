@@ -12,6 +12,7 @@ using UniGetUI.PackageEngine.Classes.Packages.Classes;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Interfaces.ManagerProviders;
+using UniGetUI.PackageEngine.Operations.LockedFiles;
 using UniGetUI.PackageEngine.Operations.Reboot;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
@@ -85,19 +86,39 @@ namespace UniGetUI.PackageEngine.Operations
         public readonly InstallOptions Options;
         public readonly OperationType Role;
         private readonly UninstallPackageOperation? _uninstallBeforeReinstall;
+        private readonly UninstallPackageOperation? _uninstallPrerequisite;
+        internal static TimeSpan ReinstallCheckTimeout { get; set; } = TimeSpan.FromSeconds(60);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+            string,
+            Lazy<Task<string?>>
+        > _reinstallChecks = new();
         private bool _reinstallsThisAttempt;
         private readonly bool _autoPinned;
         private OperationType CommandRole => _reinstallsThisAttempt ? OperationType.Install : Role;
 
         internal void AdoptReinstallStepFailure()
         {
-            if (_uninstallBeforeReinstall?.FailedBecauseApplicationRunning is not true)
+            if (_uninstallBeforeReinstall is null)
                 return;
-            FailedBecauseApplicationRunning = true;
+            if (_uninstallBeforeReinstall.FailedBecauseApplicationRunning)
+                FailedBecauseApplicationRunning = true;
+            else if (_uninstallBeforeReinstall.FailedBecauseWindowsInstallerBusy)
+                FailedBecauseWindowsInstallerBusy = true;
+            else
+                return;
             Metadata.FailureMessage = _uninstallBeforeReinstall.Metadata.FailureMessage;
         }
         internal bool IsReinstallStep { get; init; }
         public bool FailedBecauseApplicationRunning { get; private set; }
+        public IReadOnlyList<LockingProcess> LockingProcesses { get; private set; } = [];
+        private bool _failedBecauseFileInUse;
+        private IReadOnlyList<LockingProcess> _lockingProcessesToClose = [];
+        public bool FailedBecauseUpdateNotSupported { get; private set; }
+        protected bool FailureChangedPackage { get; private set; }
+        internal bool FailedBecauseWindowsInstallerBusy { get; private set; }
+        internal bool WaitsForWindowsInstallerBeforeNextAttempt { get; private set; }
+        internal const int MaxWindowsInstallerBusyRetries = 3;
+        private int _windowsInstallerBusyRetries;
         public Task SuccessHandled { get; private set; } = Task.CompletedTask;
         private IReadOnlyList<string> _closeRunningAppProcessNames = [];
         private readonly List<string> _brokerKillBeforeOperationAdded = [];
@@ -136,6 +157,8 @@ namespace UniGetUI.PackageEngine.Operations
         {
             Package = package;
             Role = role;
+            if (role is OperationType.Install)
+                _uninstallPrerequisite = req as UninstallPackageOperation;
             if (role is OperationType.Update)
             {
                 var unpinned = options.WithoutSavedVersion();
@@ -180,6 +203,9 @@ namespace UniGetUI.PackageEngine.Operations
 
             Enqueued += (_, _) =>
             {
+                if (Package.Manager.OperationHelper.AppliesElevationRequirementsWhenQueued)
+                    Package.Manager.OperationHelper.ApplyElevationRequirements(Package, Options, CommandRole);
+
                 ApplyCapabilities(
                     RequiresAdminRights(),
                     Options.InteractiveInstallation,
@@ -195,6 +221,11 @@ namespace UniGetUI.PackageEngine.Operations
             };
             OperationSucceeded += (_, _) => Package.Manager.InvalidateInstalledPackages();
             OperationSucceeded += (_, _) => RecordPendingRebootState();
+            OperationSucceeded += (_, _) =>
+            {
+                if (!IsReinstallStep)
+                    RetryAfterRestartStore.Cancel(Package.Manager.Id, Package.Id);
+            };
             OperationSucceeded += (_, _) => SuccessHandled = HandleSuccess();
             OperationFailed += (_, _) => HandleFailure();
         }
@@ -283,6 +314,9 @@ namespace UniGetUI.PackageEngine.Operations
                 case RetryMode.Retry_CloseRunningApp:
                     QueueCloseRunningAppAttempt();
                     break;
+                case RetryMode.Retry_CloseLockingApps:
+                    _lockingProcessesToClose = LockingProcesses.Where(process => process.CanBeClosed).ToArray();
+                    break;
                 case RetryMode.Retry:
                     break;
                 default:
@@ -310,6 +344,13 @@ namespace UniGetUI.PackageEngine.Operations
                 + Package.OverridenOptions.ToString();
         }
 
+        protected override void PrepareProcessEnvironment() =>
+            Package.Manager.PrepareProcessEnvironment(
+                process.StartInfo.Environment,
+                IsBackgroundOperation,
+                Package.Name
+            );
+
         protected sealed override void PrepareProcessStartInfo()
         {
             bool IsAdmin = CoreTools.IsAdministrator();
@@ -326,6 +367,7 @@ namespace UniGetUI.PackageEngine.Operations
                 IsAdmin = true;
                 if (
                     OperatingSystem.IsLinux()
+                    || OperatingSystem.IsMacOS()
                     || Settings.Get(Settings.K.DoCacheAdminRights)
                     || Settings.Get(Settings.K.DoCacheAdminRightsForBatches)
                 )
@@ -410,6 +452,9 @@ namespace UniGetUI.PackageEngine.Operations
                 }
             );
 
+            if (WaitsForWindowsInstallerBeforeNextAttempt && !await WaitForWindowsInstallerAsync())
+                return OperationVeredict.Canceled;
+
             if (IsReinstallStep && ShouldUseAgentBroker())
             {
                 Line(
@@ -466,6 +511,38 @@ namespace UniGetUI.PackageEngine.Operations
             return await PerformBrokerOperation();
         }
 
+        protected override void OnRunCompleted()
+        {
+            _windowsInstallerBusyRetries = 0;
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+            base.OnRunCompleted();
+        }
+
+        private async Task<bool> WaitForWindowsInstallerAsync()
+        {
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+#if WINDOWS
+            if (Package.Manager is WinGet winget)
+            {
+                Line(
+                    CoreTools.Translate("Another installation is in progress. Waiting for it to finish before trying again..."),
+                    LineType.ProgressIndicator
+                );
+                try
+                {
+                    await winget.WaitForWindowsInstallerAsync(CancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            }
+#else
+            await Task.CompletedTask;
+#endif
+            return true;
+        }
+
         private async Task<OperationVeredict> PerformLocalOperation()
         {
             if (Package.Manager.OperationHelper is IManagedPackageOperationHelper managed)
@@ -484,6 +561,12 @@ namespace UniGetUI.PackageEngine.Operations
                     return OperationVeredict.Canceled;
                 }
             }
+
+            if (Package.Manager.IsReady() && Package.Manager.TryReloadMissingExecutable())
+            {
+                PrepareProcessStartInfo();
+            }
+
             return await base.PerformOperation();
         }
 
@@ -769,7 +852,7 @@ namespace UniGetUI.PackageEngine.Operations
             var capturedOutput = new List<string>();
             _brokerStreamedOutput = capturedOutput;
             var stdout = new StreamedOutputLineBuffer(this, LineType.Information, capturedOutput);
-            var stderr = new StreamedOutputLineBuffer(this, LineType.Error, capturedOutput);
+            var stderr = new StreamedOutputLineBuffer(this, LineType.StandardError, capturedOutput);
 
             await using (channel.ConfigureAwait(false))
             {
@@ -1217,6 +1300,35 @@ namespace UniGetUI.PackageEngine.Operations
             );
 
             FailedBecauseApplicationRunning = false;
+            LockingProcesses = [];
+            _failedBecauseFileInUse = false;
+            FailedBecauseUpdateNotSupported = false;
+            FailureChangedPackage = false;
+            WaitsForWindowsInstallerBeforeNextAttempt = false;
+            FailedBecauseWindowsInstallerBusy = false;
+#if WINDOWS
+            if (Package.Manager is WinGet winget && winget.ReportedWindowsInstallerBusy(Output, ReturnCode))
+            {
+                if (veredict is OperationVeredict.AutoRetry && _windowsInstallerBusyRetries < MaxWindowsInstallerBusyRetries)
+                {
+                    _windowsInstallerBusyRetries++;
+                    WaitsForWindowsInstallerBeforeNextAttempt = true;
+                    Logger.Warn(
+                        $"Another Windows Installer operation was in progress during the {CommandRole} of {Package.Id}; "
+                        + $"retrying once it finishes (attempt {_windowsInstallerBusyRetries} of {MaxWindowsInstallerBusyRetries})"
+                    );
+                }
+                else if (veredict is OperationVeredict.AutoRetry)
+                {
+                    veredict = OperationVeredict.Failure;
+                }
+                FailedBecauseWindowsInstallerBusy = veredict is OperationVeredict.Failure;
+            }
+            else
+            {
+                _windowsInstallerBusyRetries = 0;
+            }
+#endif
             Metadata.FailureTitle = _genericFailureTitle;
             Metadata.FailureMessage = _genericFailureMessage;
             if (veredict is OperationVeredict.Failure)
@@ -1232,15 +1344,33 @@ namespace UniGetUI.PackageEngine.Operations
                     is { Length: > 0 } explanation
                 )
                     Metadata.FailureMessage = explanation;
+                FailureChangedPackage = Package.Manager.OperationHelper.FailedOperationChangedPackage(
+                    Package,
+                    CommandRole,
+                    Output,
+                    ReturnCode,
+                    Options
+                );
                 if (CommandRole is OperationType.Update)
+                {
                     ExplainNotApplicableUpdate(Output, ReturnCode);
+                    FailedBecauseUpdateNotSupported =
+                        Package.Manager.OperationHelper.UpdateWasRefusedByPublisher(Output, ReturnCode);
+                }
                 ExplainInstallerHashMismatch(ReturnCode);
                 ExplainApplicationCurrentlyRunning(Output, ReturnCode);
                 ExplainFileInUse(Output);
+                ExplainLockingProcesses();
+                if (!FailureChangedPackage)
+                    ExplainUninstalledByTheReinstall();
             }
 
             return Task.FromResult(veredict);
         }
+
+        public static bool CanRetryClosingLockingApps(PackageOperation operation)
+            => !IsBrokerEligible(operation.Package)
+               && operation.LockingProcesses.Any(process => process.CanBeClosed);
 
         public static bool CanRetryClosingRunningApp(PackageOperation operation)
         {
@@ -1340,6 +1470,7 @@ namespace UniGetUI.PackageEngine.Operations
         private void ClearCloseRunningAppAttempt()
         {
             _closeRunningAppProcessNames = [];
+            _lockingProcessesToClose = [];
             foreach (var processName in _brokerKillBeforeOperationAdded)
                 Options.KillBeforeOperation.Remove(processName);
             _brokerKillBeforeOperationAdded.Clear();
@@ -1347,7 +1478,16 @@ namespace UniGetUI.PackageEngine.Operations
 
         protected override IReadOnlyList<InnerOperation> GetAttemptPreOperations()
         {
-            var ops = new List<InnerOperation>(_closeRunningAppProcessNames.Count);
+            var ops = new List<InnerOperation>(_closeRunningAppProcessNames.Count + 1);
+            if (_lockingProcessesToClose.Count > 0)
+            {
+                ops.Add(
+                    new InnerOperation(
+                        new CloseLockingProcessesOperation(_lockingProcessesToClose),
+                        mustSucceed: false
+                    )
+                );
+            }
             foreach (var processName in _closeRunningAppProcessNames)
             {
                 ops.Add(
@@ -1385,14 +1525,86 @@ namespace UniGetUI.PackageEngine.Operations
 #endif
         }
 
+        private void ExplainUninstalledByTheReinstall()
+        {
+            UninstallPackageOperation? uninstall = Role is OperationType.Update
+                ? _uninstallBeforeReinstall
+                : _uninstallPrerequisite;
+            if (CommandRole is not OperationType.Install || uninstall?.Status is not OperationStatus.Succeeded)
+                return;
+
+            string version = Options.Version.Length > 0 ? Options.Version
+                : Package.IsUpgradable ? Package.NewVersionString
+                : "";
+            string uninstalled = version.Length > 0
+                ? CoreTools.Translate(
+                    "{package} was uninstalled so that version {version} could be installed, but the installation failed, so {package} is no longer installed. Retry, or install it again.",
+                    new Dictionary<string, object?> { { "package", Package.Name }, { "version", version } }
+                )
+                : CoreTools.Translate(
+                    "{package} was uninstalled so that it could be installed again, but the installation failed, so {package} is no longer installed. Retry, or install it again.",
+                    new Dictionary<string, object?> { { "package", Package.Name } }
+                );
+            Metadata.FailureMessage =
+                Metadata.FailureMessage == _genericFailureMessage
+                    ? uninstalled
+                    : $"{uninstalled} {Metadata.FailureMessage}";
+        }
+
         private void ExplainFileInUse(List<string> output)
         {
             if (!output.Any(line => line.Contains("[WinError 32]", StringComparison.Ordinal)))
                 return;
 
+            _failedBecauseFileInUse = true;
             Metadata.FailureMessage = CoreTools.Translate(
                 "A file of {package} is in use by another program. Close any program that may be using it, then try again",
                 new Dictionary<string, object?> { { "package", Package.Name } }
+            );
+        }
+
+        private void ExplainLockingProcesses()
+        {
+            bool explainable =
+                Metadata.FailureMessage == _genericFailureMessage
+                || FailedBecauseApplicationRunning
+                || _failedBecauseFileInUse;
+            if (!explainable || !LockingProcessFinder.IsAvailable)
+                return;
+
+            string? installLocation;
+            try
+            {
+                installLocation = Package.Manager.DetailsHelper.GetInstallLocation(Package);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not read the install location of {Package.Id} to find the programs using it");
+                Logger.Warn(ex);
+                return;
+            }
+            var lockingProcesses = LockingProcessFinder.FindInFolder(installLocation);
+            if (lockingProcesses.Count == 0)
+                return;
+
+            Logger.Warn(
+                $"The {CommandRole} of {Package.Id} failed while these programs were using files in \"{installLocation}\": "
+                + string.Join(", ", lockingProcesses.Select(process => $"{process.DisplayName} (pid={process.ProcessId}, {process.Kind})"))
+            );
+
+            var closable = lockingProcesses.Where(process => process.CanBeClosed).ToArray();
+            if (closable.Length == 0)
+                return;
+
+            LockingProcesses = closable;
+            Metadata.FailureMessage = string.Join(
+                "\n",
+                CoreTools.Translate(
+                    "{package} is in use by these programs:",
+                    new Dictionary<string, object?> { { "package", Package.Name } }
+                ),
+                LockingProcessNames.BulletList(closable),
+                CoreTools.Translate("Close them, then try again")
             );
         }
 
@@ -1414,12 +1626,27 @@ namespace UniGetUI.PackageEngine.Operations
                 return;
             }
 
+            if (winget.ReportedUnconfirmedUpgradeLookup(Package))
+            {
+                Metadata.FailureMessage = CoreTools.Translate(
+                    "{package} could not be updated because its package source was busy or unreachable. Try again in a few minutes",
+                    new Dictionary<string, object?> { { "package", Package.Name } }
+                );
+                return;
+            }
+
             Metadata.FailureMessage = CoreTools.Translate(
                 "{package} may already be up to date, or no installer matches this system",
                 new Dictionary<string, object?> { { "package", Package.Name } }
             );
 #endif
         }
+
+        public static bool CanIgnoreUpdatesAfterFailure(PackageOperation operation) =>
+            operation.FailedBecauseUpdateNotSupported;
+
+        public static bool IsWorthRetryingInBulk(AbstractOperation operation) =>
+            operation is not PackageOperation { FailedBecauseUpdateNotSupported: true };
 
         private void ExplainInstallerHashMismatch(int returnCode)
         {
@@ -1506,25 +1733,57 @@ namespace UniGetUI.PackageEngine.Operations
                         .ToArray()
                 );
 
+                // Never adopt a copy installed in a different scope than the one this operation targets,
+                // resolved with the same precedence the manager helpers use
+                string? effectiveScope = Package.OverridenOptions.Scope ?? Options.InstallationScope;
+                string? targetScope = string.IsNullOrWhiteSpace(effectiveScope)
+                    ? null
+                    : effectiveScope.ToLowerInvariant();
+
+                // IsSamePackageAs keys on the display name, which can alias distinct canonical sources
+                if (Package.Manager.Capabilities.InstalledPackagesKeepTheirSource)
+                {
+                    installedMatches = installedMatches
+                        .Where(candidate => candidate.Source.Name == Package.Source.Name)
+                        .ToArray();
+                }
+                if (targetScope is not null && Package.Manager.Capabilities.ReportsReliableInstalledScope)
+                {
+                    installedMatches = installedMatches
+                        .Where(candidate =>
+                            candidate.NormalizedReportedScope is null
+                            || candidate.NormalizedReportedScope == targetScope)
+                        .ToArray();
+                }
+
                 if (installedMatches.Length > 0)
                 {
                     if (!string.IsNullOrWhiteSpace(fallbackVersion))
                     {
-                        var exactMatch = installedMatches.FirstOrDefault(candidate =>
-                            candidate.VersionString.Equals(
-                                fallbackVersion,
-                                StringComparison.OrdinalIgnoreCase
-                            )
-                        );
-                        if (exactMatch is not null)
+                        var exactMatches = installedMatches
+                            .Where(candidate =>
+                                candidate.VersionString.Equals(
+                                    fallbackVersion,
+                                    StringComparison.OrdinalIgnoreCase
+                                ))
+                            .ToArray();
+                        if (exactMatches.Length > 0)
                         {
-                            return exactMatch;
+                            return SpansSeveralScopes(exactMatches)
+                                ? CreateSyntheticInstalledPackage(fallbackVersion)
+                                : exactMatches[0];
                         }
 
                         if (preferFallbackVersionWhenMissing)
                         {
                             return CreateSyntheticInstalledPackage(fallbackVersion);
                         }
+                    }
+
+                    // Without a known target scope, copies in several scopes cannot be told apart
+                    if (SpansSeveralScopes(installedMatches))
+                    {
+                        return CreateSyntheticInstalledPackage(fallbackVersion);
                     }
 
                     return installedMatches
@@ -1542,6 +1801,9 @@ namespace UniGetUI.PackageEngine.Operations
 
             return CreateSyntheticInstalledPackage(fallbackVersion);
         }
+
+        private static bool SpansSeveralScopes(IEnumerable<IPackage> packages) =>
+            packages.Select(p => p.NormalizedReportedScope).Distinct().Count() > 1;
 
         private IPackage CreateSyntheticInstalledPackage(string version)
         {
@@ -1569,7 +1831,14 @@ namespace UniGetUI.PackageEngine.Operations
         {
             List<InnerOperation> l = new();
             if (preReq is not null)
-                l.Add(new(preReq, true));
+                l.Add(
+                    new(
+                        preReq,
+                        mustSucceed: true,
+                        skipOnceSucceeded: role is OperationType.Install
+                            && preReq is UninstallPackageOperation
+                    )
+                );
 
             // For brokered operations the kill/pre/post actions are owned by the broker:
             // they are carried in the broker request so that policy is evaluated before
@@ -1631,8 +1900,82 @@ namespace UniGetUI.PackageEngine.Operations
             return kept;
         }
 
-        protected override string? RefusalBeforeStart()
+        protected override async Task<string?> RefusalBeforeStartAsync()
         {
+            if (RefusalBeforeStart() is { } refusal)
+                return refusal;
+
+            bool uninstallIsScheduled = Role is OperationType.Update
+                ? _uninstallBeforeReinstall is { Status: not OperationStatus.Succeeded }
+                    && !IsKnownToBeUninstalled(Package)
+                : _uninstallPrerequisite is { Status: not OperationStatus.Succeeded };
+            if (!uninstallIsScheduled || IsBrokerEligible(Package))
+                return null;
+
+            string? reinstallRefusal;
+            try
+            {
+                reinstallRefusal = await GetReinstallCheck(Package, Options)
+                    .WaitAsync(ReinstallCheckTimeout, CancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                reinstallRefusal = CoreTools.Translate(
+                    "{0} was not uninstalled: checking that it could be installed again afterwards took longer than {1} seconds. Try again later.",
+                    Package.Name,
+                    (int)Math.Ceiling(ReinstallCheckTimeout.TotalSeconds)
+                );
+            }
+
+            if (reinstallRefusal is not null)
+                Metadata.FailureMessage = reinstallRefusal;
+            return reinstallRefusal;
+        }
+
+        internal static Task<string?> GetReinstallCheck(IPackage package, InstallOptions options)
+        {
+            string key = string.Join(
+                '\u001f',
+                package.Manager.Name,
+                package.Source.Name,
+                package.Id,
+                package.RequiresReinstallToUpdate,
+                package.OverridenOptions.Scope ?? "",
+                options.Version,
+                options.InstallationScope,
+                options.Architecture,
+                string.Join(' ', options.CustomParameters_Install)
+            );
+            var check = _reinstallChecks.GetOrAdd(
+                key,
+                _ => new Lazy<Task<string?>>(() =>
+                    Task.Run(() => package.Manager.OperationHelper.GetReinstallRefusal(package, options))
+                )
+            );
+            Task<string?> task = check.Value;
+            _ = task.ContinueWith(
+                _ => _reinstallChecks.TryRemove(new KeyValuePair<string, Lazy<Task<string?>>>(key, check)),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
+            return task;
+        }
+
+        private string? RefusalBeforeStart()
+        {
+            if (Role is OperationType.Uninstall && !Package.Manager.Capabilities.CanUninstall)
+                return CoreTools.Translate(
+                    "{0} does not support uninstalling packages.",
+                    Package.Manager.DisplayName
+                );
+
+            if (Package.Manager.Capabilities.ElevatesItself && Settings.Get(Settings.K.ProhibitElevation))
+                return CoreTools.Translate(
+                    "{0} asks for administrator rights on its own to finish this operation, and elevation is prohibited in UniGetUI's settings.",
+                    Package.Manager.DisplayName
+                );
+
             if (Role is not OperationType.Update)
                 return null;
 
@@ -1799,10 +2142,26 @@ namespace UniGetUI.PackageEngine.Operations
         )
             : base(package, options, OperationType.Install, IgnoreParallelInstalls, req) { }
 
-        protected override Task HandleFailure()
+        protected override async Task HandleFailure()
         {
             Package.SetTag(PackageTag.Failed);
-            return Task.CompletedTask;
+            if (!FailureChangedPackage)
+                return;
+
+            try
+            {
+                bool explicitVersionRequested = !string.IsNullOrWhiteSpace(Options.Version);
+                var installedPackage = await ResolveInstalledPackageSnapshotAsync(
+                    explicitVersionRequested ? Options.Version : Package.VersionString,
+                    preferFallbackVersionWhenMissing: explicitVersionRequested
+                );
+                await InstalledPackagesLoader.Instance.AddForeign(installedPackage);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not list {Package.Id} as installed after its failed install");
+                Logger.Warn(ex);
+            }
         }
 
         protected override async Task HandleSuccess()
@@ -1882,10 +2241,41 @@ namespace UniGetUI.PackageEngine.Operations
 
         public bool KeepUpdatesPaused { get; init; }
 
-        protected override Task HandleFailure()
+        protected override async Task HandleFailure()
         {
             Package.SetTag(PackageTag.Failed);
-            return Task.CompletedTask;
+            if (!FailureChangedPackage)
+                return;
+
+            try
+            {
+                UpgradablePackagesLoader.Instance.Remove(Package);
+                InstalledPackagesLoader.Instance.Remove(Package);
+                var (targetVersion, explicitVersionRequested) = ResolveTargetVersion();
+                var installedPackage = await ResolveInstalledPackageSnapshotAsync(
+                    targetVersion,
+                    preferFallbackVersionWhenMissing: explicitVersionRequested
+                );
+                await InstalledPackagesLoader.Instance.AddForeign(installedPackage);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not list {Package.Id} at its new version after its failed update");
+                Logger.Warn(ex);
+            }
+        }
+
+        private (string TargetVersion, bool ExplicitVersionRequested) ResolveTargetVersion()
+        {
+            string? honoredVersion = string.IsNullOrWhiteSpace(Options.Version)
+                ? null
+                : UpdateVersionPin.HonoredUpdateVersion(Package, Options);
+            string targetVersion = honoredVersion is not null
+                ? honoredVersion
+                : string.IsNullOrWhiteSpace(Package.NewVersionString)
+                    ? Package.VersionString
+                    : Package.NewVersionString;
+            return (targetVersion, honoredVersion is not null);
         }
 
         protected override async Task HandleSuccess()
@@ -1899,15 +2289,7 @@ namespace UniGetUI.PackageEngine.Operations
             UpgradablePackagesLoader.Instance.Remove(Package);
             InstalledPackagesLoader.Instance.Remove(Package);
 
-            string? honoredVersion = string.IsNullOrWhiteSpace(Options.Version)
-                ? null
-                : UpdateVersionPin.HonoredUpdateVersion(Package, Options);
-            bool explicitVersionRequested = honoredVersion is not null;
-            string targetVersion = honoredVersion is not null
-                ? honoredVersion
-                : string.IsNullOrWhiteSpace(Package.NewVersionString)
-                    ? Package.VersionString
-                    : Package.NewVersionString;
+            var (targetVersion, explicitVersionRequested) = ResolveTargetVersion();
             IgnoredUpdatesDatabase.ForgetAvailableUpdate(Package, targetVersion);
 
             if (Settings.Get(Settings.K.AskToDeleteNewDesktopShortcuts))
@@ -1929,12 +2311,64 @@ namespace UniGetUI.PackageEngine.Operations
             );
             await InstalledPackagesLoader.Instance.AddForeign(installedPackage);
 
+            if (Package.Manager.Capabilities.UpdateUpgradesOtherPackages)
+                await ReconcileOtherUpgradedPackagesAsync();
+
             if (
                 !KeepUpdatesPaused
                 && await Package.HasUpdatesIgnoredAsync()
                 && await Package.GetIgnoredUpdatesVersionAsync() != "*"
             )
                 await Package.RemoveFromIgnoredUpdatesAsync();
+        }
+
+        private async Task ReconcileOtherUpgradedPackagesAsync()
+        {
+            try
+            {
+                IPackageManager manager = Package.Manager;
+                IReadOnlyList<IPackage> installed = await Task.Run(() =>
+                    manager.GetInstalledPackages(out bool failed) is var packages && !failed ? packages : []
+                );
+                Dictionary<string, IPackage> installedById = installed
+                    .GroupBy(package => package.Id)
+                    .ToDictionary(group => group.Key, group => group.First());
+                if (installedById.Count == 0)
+                    return;
+
+                foreach (IPackage update in UpgradablePackagesLoader.Instance.Packages.ToArray())
+                {
+                    if (
+                        update.Manager == manager
+                        && update.Id != Package.Id
+                        && installedById.TryGetValue(update.Id, out IPackage? current)
+                        && (
+                            manager.CompareVersions(current.VersionString, update.NewVersionString) is >= 0
+                            || current.VersionString == update.NewVersionString
+                        )
+                    )
+                        UpgradablePackagesLoader.Instance.Remove(update);
+                }
+
+                foreach (IPackage stale in InstalledPackagesLoader.Instance.Packages.ToArray())
+                {
+                    if (
+                        stale.Manager == manager
+                        && stale.Id != Package.Id
+                        && installedById.TryGetValue(stale.Id, out IPackage? current)
+                        && current.VersionString != stale.VersionString
+                    )
+                    {
+                        InstalledPackagesLoader.Instance.Remove(stale);
+                        await InstalledPackagesLoader.Instance.AddForeign(current);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not refresh the other {Package.Manager.DisplayName} packages after updating {Package.Id}");
+                Logger.Warn(ex);
+            }
         }
 
         protected override void Initialize()

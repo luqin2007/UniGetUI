@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using UniGetUI.Core.Classes;
@@ -110,28 +111,19 @@ public partial class Cargo : PackageManager
 
     protected override IReadOnlyList<Package> FindPackages_UnSafe(string query)
     {
-        using Process p = GetProcess(Status.ExecutablePath, "search -q --color=never " + query);
-        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.FindPackages, p);
-        p.Start();
-
-        string? line;
-        List<Package> Packages = [];
-        while ((line = p.StandardOutput.ReadLine()) is not null)
+        var (Packages, logger, exitCode, error) = RunSearch("search -q --color=never -- " + query);
+        if (exitCode != 0 && RequiresCratesIoRegistry(error))
         {
-            logger.AddToStdOut(line);
-            var match = SearchLineRegex().Match(line);
-            if (match.Success)
-            {
-                var id = match.Groups[1].Value;
-                var version = match.Groups[2].Value;
-                Packages.Add(
-                    new Package(CoreTools.FormatAsName(id), id, version, DefaultSource, this)
-                );
-            }
+            logger.AddToStdErr("crates-io is replaced in the Cargo configuration; retrying the search on crates.io with --registry crates-io");
+            logger.Close(exitCode);
+            (Packages, logger, exitCode, _) = RunSearch("search -q --color=never --registry crates-io -- " + query);
         }
 
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
-        p.WaitForExit();
+        if (exitCode != 0)
+        {
+            logger.Close(exitCode);
+            throw new InvalidOperationException($"Cargo search failed with exit code {exitCode}.");
+        }
 
         List<Package> BinPackages = [];
 
@@ -156,9 +148,43 @@ public partial class Cargo : PackageManager
 
         }
 
-        logger.Close(p.ExitCode);
+        logger.Close(exitCode);
 
         return [.. BinPackages];
+    }
+
+    internal static bool RequiresCratesIoRegistry(string error) =>
+        error.Contains("crates-io is replaced with", StringComparison.Ordinal)
+        && error.Contains("--registry crates-io", StringComparison.Ordinal);
+
+    private (List<Package> Packages, IProcessTaskLogger Logger, int ExitCode, string Error) RunSearch(
+        string arguments)
+    {
+        using Process p = GetProcess(Status.ExecutablePath, arguments);
+        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.FindPackages, p);
+        p.Start();
+        Task<string> stderr = p.StandardError.ReadToEndAsync();
+
+        string? line;
+        List<Package> Packages = [];
+        while ((line = p.StandardOutput.ReadLine()) is not null)
+        {
+            logger.AddToStdOut(line);
+            var match = SearchLineRegex().Match(line);
+            if (match.Success)
+            {
+                var id = match.Groups[1].Value;
+                var version = match.Groups[2].Value;
+                Packages.Add(
+                    new Package(CoreTools.FormatAsName(id), id, version, DefaultSource, this)
+                );
+            }
+        }
+
+        string error = stderr.GetAwaiter().GetResult();
+        logger.AddToStdErr(error);
+        p.WaitForExit();
+        return (Packages, logger, p.ExitCode, error);
     }
 
     protected override IReadOnlyList<Package> GetAvailableUpdates_UnSafe()
@@ -225,7 +251,11 @@ public partial class Cargo : PackageManager
     }
 
     private IReadOnlyList<Package> GetPackages(LoggableTaskType taskType) =>
-        GetPackages(TaskRecycler<List<CargoListEntry>>.RunOrAttach(GetInstalledCommandOutput, 15), taskType);
+        GetPackages(
+            PackageListingScope.IsListingOnly
+                ? ListInstalledWithoutRecovery()
+                : TaskRecycler<List<CargoListEntry>>.RunOrAttach(GetInstalledCommandOutput, 15),
+            taskType);
 
     internal IReadOnlyList<Package> GetPackages(
         IEnumerable<CargoListEntry> entries,
@@ -257,7 +287,16 @@ public partial class Cargo : PackageManager
                     Logger.Debug($"Skipping crates.io update detection for {entry.Id} from {entry.SourceDescription}.");
                     continue;
                 }
-                var (_, manifest) = CratesIOClient.GetManifest(entry.Id);
+                CargoManifest manifest;
+                try
+                {
+                    manifest = CratesIOClient.GetManifest(entry.Id).Item2;
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound)
+                {
+                    Logger.Warn($"Skipping update detection for {entry.Id}: crates.io no longer has this crate.");
+                    continue;
+                }
                 if (CratesIOClient.SelectUpdate(manifest, entry.InstalledVersion) is { } update)
                     Packages.Add(
                         new Package(
@@ -280,9 +319,30 @@ public partial class Cargo : PackageManager
 
     private List<CargoListEntry> GetInstalledCommandOutput()
     {
-        List<string> stdout = [];
         CargoInstallTracker.RecoverAsync(CargoConfiguration.GetRoot(), CancellationToken.None)
             .GetAwaiter().GetResult();
+        return RunInstallList();
+    }
+
+    // Recovery rolls files back, so a listing-only scan fails instead of listing a half-installed state.
+    internal List<CargoListEntry> ListInstalledWithoutRecovery()
+    {
+        if (CargoInstallTracker.HasInterruptedTransactionAsync(CargoConfiguration.GetRoot(), CancellationToken.None)
+            .GetAwaiter().GetResult())
+        {
+            Logger.Warn(
+                "Remote rescan: Cargo listing refused because an interrupted UniGetUI Cargo installation "
+                    + "needs recovery; reload packages in UniGetUI once to recover it"
+            );
+            throw new InvalidOperationException(
+                "An interrupted Cargo installation needs recovery, which a listing-only scan does not run.");
+        }
+        return RunInstallList();
+    }
+
+    private List<CargoListEntry> RunInstallList()
+    {
+        List<string> stdout = [];
         using Process p = GetProcess(Status.ExecutablePath, "install --list");
         IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.OtherTask, p);
         p.Start();

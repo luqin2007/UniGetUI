@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using UniGetUI.Avalonia.Infrastructure;
 using UniGetUI.Avalonia.ViewModels;
+using UniGetUI.Avalonia.ViewModels.Pages;
 using UniGetUI.Avalonia.ViewModels.Pages.SettingsPages;
 using UniGetUI.Avalonia.Views.Controls;
 using UniGetUI.Avalonia.Views.Controls.Settings;
@@ -45,7 +46,7 @@ public sealed partial class ManagersHomepage : UserControl, ISettingsPage
             var thickness = isFirst ? new Thickness(1) : new Thickness(1, 0, 1, 1);
 
             // ── Status badge (decorative — status surfaced via toggle HelpText) ─
-            var badge = new StatusBadge { HorizontalAlignment = HorizontalAlignment.Center };
+            var badge = new StatusBadge { HorizontalAlignment = HorizontalAlignment.Right };
             AutomationProperties.SetAccessibilityView(badge, AccessibilityView.Raw);
 
             // ── Enable/disable toggle ────────────────────────────────────────
@@ -53,7 +54,7 @@ public sealed partial class ManagersHomepage : UserControl, ISettingsPage
             {
                 OnContent = "",
                 OffContent = "",
-                HorizontalAlignment = HorizontalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             AutomationProperties.SetName(toggle, manager.DisplayName);
@@ -68,6 +69,7 @@ public sealed partial class ManagersHomepage : UserControl, ISettingsPage
             {
                 if (_isLoadingToggles) return;
                 CoreSettings.SetDictionaryItem(CoreSettings.K.DisabledManagers, manager.Name, toggle.IsChecked != true);
+                PackagesPageViewModel.NotifyManagersChanged();
                 await Task.Run(manager.Initialize);
                 ApplyStatusBadge(manager, toggle, badge);
                 (MainWindow.Instance?.DataContext as MainWindowViewModel)?.ReloadPagesWithoutReadyManager();
@@ -78,6 +80,7 @@ public sealed partial class ManagersHomepage : UserControl, ISettingsPage
             {
                 Orientation = Orientation.Vertical,
                 Spacing = 4,
+                HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             toggleAndBadge.Children.Add(toggle);

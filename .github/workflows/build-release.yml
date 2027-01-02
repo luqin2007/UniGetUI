@@ -196,16 +196,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nuget-
 
-      - name: Install Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.x'
-
       - name: Install Inno Setup
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
           echo "C:\Program Files (x86)\Inno Setup 6" >> $Env:GITHUB_PATH
+
+      - name: Install 7-Zip
+        shell: pwsh
+        run: |
+          choco install 7zip -y --no-progress
+          $SevenZipPath = Join-Path $env:ProgramFiles "7-Zip"
+          if (-not (Test-Path (Join-Path $SevenZipPath "7z.exe"))) { throw "7-Zip was not installed at $SevenZipPath." }
+          echo $SevenZipPath >> $Env:GITHUB_PATH
 
       - name: Install code-signing tools
         shell: pwsh
@@ -304,6 +307,36 @@ jobs:
             Write-Host ("Removed {0} oversized PDBs above {1:N2} MiB ({2:N2} MiB total)." -f $PdbsToRemove.Count, ($MaxShippedPdbSizeBytes / 1MB), ($RemovedPdbBytes / 1MB))
           }
 
+      - name: Generate third-party notices
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/generate-third-party-notices.ps1 `
+            -PublishDir unigetui_bin `
+            -RuntimeIdentifier 'win-${{ matrix.platform }}' `
+            -Version '${{ needs.preflight.outputs.package-version }}'
+
+      - name: Require third-party notices
+        shell: pwsh
+        run: |
+          foreach ($File in 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.json') {
+            if (-not (Test-Path -LiteralPath "unigetui_bin/$File" -PathType Leaf)) {
+              throw "$File was not generated into unigetui_bin."
+            }
+          }
+
+      - name: Upload third-party notices
+        if: matrix.platform == 'x64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: third-party-notices
+          if-no-files-found: error
+          path: |
+            unigetui_bin/THIRD-PARTY-NOTICES.txt
+            unigetui_bin/THIRD-PARTY-NOTICES.json
+
       - name: Code-sign binaries
         if: ${{ fromJSON(needs.preflight.outputs.dry-run) == false }}
         shell: pwsh
@@ -369,40 +402,31 @@ jobs:
             throw "Expected exactly one passing policy signer-binding test; observed $($ExecutedTests.Count)."
           }
 
-      - name: Build installer
+      - name: Prepare installer
         shell: pwsh
         run: |
-          $Platform = '${{ matrix.platform }}'
-          $OutputDir = Join-Path $PWD "output"
-          New-Item $OutputDir -ItemType Directory -ErrorAction SilentlyContinue | Out-Null
-
+          New-Item output -ItemType Directory -Force | Out-Null
           .\scripts\refresh-integrity-tree.ps1 -Path $PWD/unigetui_bin -FailOnUnexpectedFiles
 
-          # Configure Inno Setup to use AzureSignTool
-          $IssPath = "UniGetUI.iss"
+      - name: Build unsigned installer (dry run)
+        if: ${{ fromJSON(needs.preflight.outputs.dry-run) }}
+        shell: pwsh
+        run: ISCC.exe /DUnsignedInstaller /FUniGetUI.Installer.${{ matrix.platform }} /Ooutput UniGetUI.iss
 
-          # Build the installer (signing of the installer itself happens in the next step)
-          # Temporarily remove SignTool line so ISCC doesn't try to sign during build
-          $issContent = Get-Content $IssPath -Raw
-
-          try {
-            $issContentNoSign = $issContent -Replace '(?m)^SignTool=.*$', '; SignTool=azsign (disabled for CI, signed separately)'
-            $issContentNoSign = $issContentNoSign -Replace '(?m)^SignedUninstaller=yes', 'SignedUninstaller=no'
-            Set-Content $IssPath $issContentNoSign -NoNewline
-
-            $InstallerBaseName = "UniGetUI.Installer.$Platform"
-            $IsccArgs = @($IssPath, "/F$InstallerBaseName", "/O$OutputDir")
-            if ([System.Boolean]::Parse('${{ needs.preflight.outputs.dry-run }}') -eq $false) {
-              Write-Host "Using lzma/ultra64 installer compression for release build."
-              $IsccArgs = @('/DInstallerCompression=lzma/ultra64') + $IsccArgs
-            }
-
-            & ISCC.exe @IsccArgs
-            if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
-          }
-          finally {
-            Set-Content $IssPath $issContent -NoNewline
-          }
+      - name: Build and sign installer
+        if: ${{ fromJSON(needs.preflight.outputs.dry-run) == false }}
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          CODE_SIGNING_KEYVAULT_URL: ${{ secrets.CODE_SIGNING_KEYVAULT_URL }}
+          CODE_SIGNING_CLIENT_ID: ${{ secrets.CODE_SIGNING_CLIENT_ID }}
+          CODE_SIGNING_CLIENT_SECRET: ${{ secrets.CODE_SIGNING_CLIENT_SECRET }}
+          CODE_SIGNING_CERTIFICATE_NAME: ${{ secrets.CODE_SIGNING_CERTIFICATE_NAME }}
+          CODE_SIGNING_TIMESTAMP_SERVER: ${{ vars.CODE_SIGNING_TIMESTAMP_SERVER }}
+        run: |
+          $adapter = (Resolve-Path .\scripts\sign-inno.ps1).Path
+          $signTool = '/Sazsign=pwsh.exe -NoProfile -NonInteractive -File $q{0}$q $f' -f $adapter
+          ISCC.exe $signTool /DInstallerCompression=lzma/ultra64 /FUniGetUI.Installer.${{ matrix.platform }} /Ooutput UniGetUI.iss
 
       - name: Stage output
         shell: pwsh
@@ -438,19 +462,13 @@ jobs:
           Write-Host "Artifact sizes saved to $SizesFile"
           Get-Content $SizesFile
 
-      - name: Code-sign installer
+      - name: Verify installer and embedded setup signatures
         if: ${{ fromJSON(needs.preflight.outputs.dry-run) == false }}
         shell: pwsh
         run: |
-          $Platform = '${{ matrix.platform }}'
-          .\scripts\sign.ps1 `
-            -InstallerPath "output/UniGetUI.Installer.$Platform.exe" `
-            -AzureTenantId '${{ secrets.AZURE_TENANT_ID }}' `
-            -KeyVaultUrl '${{ secrets.CODE_SIGNING_KEYVAULT_URL }}' `
-            -ClientId '${{ secrets.CODE_SIGNING_CLIENT_ID }}' `
-            -ClientSecret '${{ secrets.CODE_SIGNING_CLIENT_SECRET }}' `
-            -CertificateName '${{ secrets.CODE_SIGNING_CERTIFICATE_NAME }}' `
-            -TimestampServer '${{ vars.CODE_SIGNING_TIMESTAMP_SERVER }}'
+          .\scripts\verify-inno-signatures.ps1 `
+            -InstallerPath "output\UniGetUI.Installer.${{ matrix.platform }}.exe" `
+            -SignedHostPath "unigetui_bin\UniGetUI.exe"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -635,6 +653,26 @@ jobs:
           chmod +x $Launcher
           ./scripts/check-linux-glibc.ps1 -Path "bin/${{ matrix.name }}" -MaxVersion '${{ env.LINUX_GLIBC_BASELINE }}'
 
+      - name: Generate third-party notices
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/generate-third-party-notices.ps1 `
+            -PublishDir 'bin/${{ matrix.name }}' `
+            -RuntimeIdentifier '${{ matrix.runtime }}' `
+            -Version '${{ needs.preflight.outputs.package-version }}'
+
+      - name: Require third-party notices
+        shell: pwsh
+        run: |
+          foreach ($File in 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.json') {
+            if (-not (Test-Path -LiteralPath "bin/${{ matrix.name }}/$File" -PathType Leaf)) {
+              throw "$File was not generated into bin/${{ matrix.name }}."
+            }
+          }
+
       - name: Install macOS packaging tools
         if: runner.os == 'macOS'
         run: brew install create-dmg
@@ -709,7 +747,19 @@ jobs:
             codesign --force --sign - "${APP_BUNDLE}"
           fi
 
-          COPYFILE_DISABLE=1 tar -czf "output/UniGetUI.${{ matrix.name }}.tar.gz" "${APP_BUNDLE}"
+          # Keep extended attributes: the signatures of the non-code files in Contents/MacOS live there,
+          # and the self-updater verifies the whole extracted bundle.
+          /usr/bin/tar -czf "output/UniGetUI.${{ matrix.name }}.tar.gz" "${APP_BUNDLE}"
+
+          if [ "$DRY_RUN" = "false" ]; then
+            # Check the archive as the self-updater will (MacAppSignature.Requirement in UniGetUI.Avalonia).
+            CHECK_DIR="$(mktemp -d)"
+            /usr/bin/tar -xzf "output/UniGetUI.${{ matrix.name }}.tar.gz" -C "$CHECK_DIR"
+            codesign --verify --deep --strict \
+              -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and (certificate leaf[subject.OU] = "N592S9ASDB")' \
+              "$CHECK_DIR/UniGetUI.app"
+            rm -rf "$CHECK_DIR"
+          fi
 
           create-dmg \
             --volname "UniGetUI" \
@@ -834,6 +884,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: output
+          pattern: UniGetUI-*
 
       - name: Add legacy installer filename
         shell: pwsh
@@ -1009,6 +1060,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: output
+          pattern: UniGetUI-*
 
       - name: Generate consolidated size report
         shell: pwsh
@@ -1048,3 +1100,73 @@ jobs:
         with:
           name: UniGetUI-size-report
           path: output/sizes.md
+
+  commit-third-party-notices:
+    name: Commit third-party notices
+    runs-on: ubuntu-latest
+    needs: [preflight, publish]
+    if: ${{ fromJSON(needs.preflight.outputs.dry-run) == false && fromJSON(needs.preflight.outputs.is-prerelease) == false }}
+    environment: ${{ needs.preflight.outputs.package-env }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.DEVOLUTIONSBOT_TOKEN }}
+
+      - name: Download third-party notices
+        uses: actions/download-artifact@v8
+        with:
+          name: third-party-notices
+          path: notices
+
+      - name: Open a pull request when a component changed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            throw 'DEVOLUTIONSBOT_TOKEN is not available to this job; pull requests opened with GITHUB_TOKEN would never run CI.'
+          }
+
+          $Target = 'src/UniGetUI.Avalonia/ThirdPartyNotices'
+          $ReleaseVersion = '${{ needs.preflight.outputs.release-version }}'
+
+          function Get-ComponentsKey([string] $Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return '' }
+            $Document = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            $Document.PSObject.Properties.Remove('appVersion')
+            return $Document | ConvertTo-Json -Depth 10 -Compress
+          }
+
+          if ((Get-ComponentsKey "$Target/THIRD-PARTY-NOTICES.json") -eq (Get-ComponentsKey 'notices/THIRD-PARTY-NOTICES.json')) {
+            Write-Host 'No third-party component changed since the committed notices.'
+            return
+          }
+
+          New-Item -ItemType Directory -Force -Path $Target | Out-Null
+          Copy-Item -Path 'notices/THIRD-PARTY-NOTICES.txt', 'notices/THIRD-PARTY-NOTICES.json' -Destination $Target -Force
+
+          $Branch = "ci/third-party-notices-$ReleaseVersion"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c $Branch
+          git add -- $Target
+          git commit -m "Update third-party notices for $ReleaseVersion"
+          if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+          git push --force origin "HEAD:refs/heads/$Branch"
+          if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
+
+          $Existing = gh pr list --head $Branch --state open --json url --jq '.[0].url'
+          if ($LASTEXITCODE -ne 0) { throw 'gh pr list failed' }
+          if ($Existing) {
+            Write-Host "Updated the existing pull request: $Existing"
+            return
+          }
+
+          gh pr create --base '${{ github.ref_name }}' --head $Branch `
+            --title "Update third-party notices for $ReleaseVersion" `
+            --body "THIRD-PARTY-NOTICES.txt and .json as generated by the $ReleaseVersion release (win-x64). Development builds ship this copy; release builds generate their own."
+          if ($LASTEXITCODE -ne 0) { throw 'gh pr create failed' }

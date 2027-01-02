@@ -5,10 +5,12 @@ using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using UniGetUI.Avalonia.Assets.Styles;
 using UniGetUI.Avalonia.Infrastructure;
 using UniGetUI.Avalonia.ViewModels;
 using UniGetUI.Avalonia.ViewModels.Pages;
@@ -100,12 +102,12 @@ public sealed class GitRepositoriesTests : IDisposable
         Assert.DoesNotContain(PageType.GitRepositories, sidebar.NavigationPages);
 
         sidebar.GitRepositoriesEnabled = true;
-        Assert.Contains(PageType.GitRepositories, sidebar.NavigationPages);
+        Assert.Contains(PageType.GitRepositories, sidebar.MorePages);
 
         sidebar.GitRepositoriesBadgeCount = 3;
         sidebar.GitRepositoriesIsLoading = true;
         sidebar.GitRepositoriesEnabled = false;
-        Assert.DoesNotContain(PageType.GitRepositories, sidebar.NavigationPages);
+        Assert.DoesNotContain(PageType.GitRepositories, sidebar.MorePages);
         Assert.False(sidebar.GitRepositoriesBadgeVisible);
         Assert.False(sidebar.GitRepositoriesIsLoading);
     }, CancellationToken.None);
@@ -287,19 +289,23 @@ public sealed class GitRepositoriesTests : IDisposable
     }, CancellationToken.None);
 
     [Theory]
-    [InlineData(1200, 12, 2)]
-    [InlineData(1200, 12, 12)]
-    [InlineData(900, 2, 12)]
-    [InlineData(700, 2, 2)]
+    [InlineData(1200, 12, 2, false)]
+    [InlineData(1200, 12, 12, false)]
+    [InlineData(900, 2, 12, false)]
+    [InlineData(700, 2, 2, false)]
+    [InlineData(1200, 12, 2, true)]
+    [InlineData(1200, 12, 12, true)]
+    [InlineData(900, 2, 12, true)]
+    [InlineData(700, 2, 2, true)]
     public Task GitListColumnsAlignAtDifferentWidthsAndScrollbarStates(
-        int width, int repositoryCount, int worktreeCount) => _session.Dispatch(() =>
+        int width, int repositoryCount, int worktreeCount, bool reservedScrollBars) => _session.Dispatch(() =>
     {
         if (!Application.Current!.Styles.OfType<FluentTheme>().Any())
             Application.Current.Styles.Add(new FluentTheme());
 
         var vm = new GitRepositoriesViewModel(new GitRepositoryService(_git)) { IsGitMissing = true };
         var repositories = new List<GitRepositoryItemViewModel>();
-        for (int i = 0; i < repositoryCount; i++)
+        for (int i = 0; i < 12; i++)
         {
             string path = Path.Combine(_testRoot, $"clone-{i}");
             var repository = new GitRepositoryItemViewModel(path, null)
@@ -311,12 +317,13 @@ public sealed class GitRepositoriesTests : IDisposable
                     "main", "main", Error: i == 1 ? "Git failed" : null),
             };
             repositories.Add(repository);
-            vm.Repositories.Add(repository);
+            if (i < repositoryCount)
+                vm.Repositories.Add(repository);
         }
         vm.SelectedRepository = repositories[0];
 
         var worktrees = new List<GitWorktreeItemViewModel>();
-        for (int i = 0; i < worktreeCount; i++)
+        for (int i = 0; i < 12; i++)
         {
             var worktree = new GitWorktreeItemViewModel(new GitWorktree(
                 Path.Combine(_testRoot, $"worktree-{i}"), null, "main", i == 0, false, null, false,
@@ -325,22 +332,39 @@ public sealed class GitRepositoriesTests : IDisposable
                 Size = (i + 1L) * 1024 * 1024,
             };
             worktrees.Add(worktree);
-            vm.Worktrees.Add(worktree);
+            if (i < worktreeCount)
+                vm.Worktrees.Add(worktree);
         }
 
         var view = new GitRepositoriesPage(vm);
         var window = new Window { Width = width, Height = 700, Content = view };
+        if (reservedScrollBars)
+            window.Styles.Add(new ScrollBarStyles());
         try
         {
+            void Settle()
+            {
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    Dispatcher.UIThread.RunJobs();
+                    window.UpdateLayout();
+                }
+            }
+
             window.Show();
-            Dispatcher.UIThread.RunJobs();
-            window.UpdateLayout();
+            Settle();
 
             var repoList = view.FindControl<ListBox>("RepositoryList")!;
             var repoScroll = repoList.GetVisualDescendants().OfType<ScrollViewer>().First();
             var worktreeScroll = view.FindControl<ScrollViewer>("WorktreeScroll")!;
-            Assert.Equal(repositoryCount > 2, repoScroll.Extent.Height > repoScroll.Viewport.Height);
-            Assert.Equal(worktreeCount > 2, worktreeScroll.Extent.Height > worktreeScroll.Viewport.Height);
+            void AssertScrollState(int repositoriesShown, int worktreesShown)
+            {
+                Assert.Equal(repositoriesShown > 2, repoScroll.Extent.Height > repoScroll.Viewport.Height);
+                Assert.Equal(worktreesShown > 2, worktreeScroll.Extent.Height > worktreeScroll.Viewport.Height);
+                Assert.Equal(reservedScrollBars && repositoriesShown > 2, repoScroll.Bounds.Width - repoScroll.Viewport.Width > 0);
+                Assert.Equal(reservedScrollBars && worktreesShown > 2, worktreeScroll.Bounds.Width - worktreeScroll.Viewport.Width > 0);
+            }
+            AssertScrollState(repositoryCount, worktreeCount);
 
             Grid Row(object item) => view.GetVisualDescendants().OfType<Grid>()
                 .Single(grid => grid.Classes.Contains("git-list-row") && ReferenceEquals(grid.DataContext, item));
@@ -355,9 +379,6 @@ public sealed class GitRepositoriesTests : IDisposable
             void SameRight(Control first, Control second) =>
                 Assert.InRange(Math.Abs(Right(first, window) - Right(second, window)), 0, 0.75);
 
-            Grid repoRow = Row(repositories[0]);
-            Grid mainRow = Row(worktrees[0]);
-            Grid otherRow = Row(worktrees[1]);
             var repoName = view.FindControl<TextBlock>("RepositoryNameLabel")!;
             var worktreeName = view.FindControl<TextBlock>("WorktreeNameLabel")!;
             var repoStatus = view.FindControl<TextBlock>("RepositoryStatusHeader")!;
@@ -367,27 +388,37 @@ public sealed class GitRepositoriesTests : IDisposable
             var repoActions = view.FindControl<TextBlock>("RepositoryActionsHeader")!;
             var worktreeActions = view.FindControl<TextBlock>("WorktreeActionsHeader")!;
 
-            SameLeft(repoName, worktreeName);
-            SameLeft(repoName, Name(repoRow, repositories[0].Name));
-            SameLeft(worktreeName, Name(mainRow, worktrees[0].Name));
-            SameLeft(repoStatus, worktreeStatus);
-            SameLeft(repoStatus, Cell(repoRow, "git-status-cell"));
-            SameLeft(worktreeStatus, Cell(mainRow, "git-status-cell"));
-            SameRight(repoSize, worktreeSize);
-            SameRight(repoSize, Cell(repoRow, "git-size-cell"));
-            SameRight(worktreeSize, Cell(mainRow, "git-size-cell"));
-            SameRight(worktreeSize, Cell(otherRow, "git-size-cell"));
-            SameLeft(repoActions, worktreeActions);
-            SameLeft(repoActions, Cell(repoRow, "git-actions"));
-            SameLeft(worktreeActions, Cell(mainRow, "git-actions"));
-            SameLeft(worktreeActions, Cell(otherRow, "git-actions"));
+            void AssertAligned()
+            {
+                Grid repoRow = Row(repositories[0]);
+                Grid mainRow = Row(worktrees[0]);
+                Grid otherRow = Row(worktrees[1]);
 
-            Button MainOpen() => Cell(mainRow, "git-actions").GetVisualDescendants().OfType<Button>()
-                .Single(button => button.Content as string == "Open folder");
-            Button OtherOpen() => Cell(otherRow, "git-actions").GetVisualDescendants().OfType<Button>()
-                .Single(button => button.Content as string == "Open folder");
-            SameLeft(MainOpen(), OtherOpen());
+                SameLeft(repoName, worktreeName);
+                SameLeft(repoName, Name(repoRow, repositories[0].Name));
+                SameLeft(worktreeName, Name(mainRow, worktrees[0].Name));
+                SameLeft(repoStatus, worktreeStatus);
+                SameLeft(repoStatus, Cell(repoRow, "git-status-cell"));
+                SameLeft(worktreeStatus, Cell(mainRow, "git-status-cell"));
+                SameRight(repoSize, worktreeSize);
+                SameRight(repoSize, Cell(repoRow, "git-size-cell"));
+                SameRight(worktreeSize, Cell(mainRow, "git-size-cell"));
+                SameRight(worktreeSize, Cell(otherRow, "git-size-cell"));
+                SameLeft(repoActions, worktreeActions);
+                SameLeft(repoActions, Cell(repoRow, "git-actions"));
+                SameLeft(worktreeActions, Cell(mainRow, "git-actions"));
+                SameLeft(worktreeActions, Cell(otherRow, "git-actions"));
 
+                Button MainOpen() => Cell(mainRow, "git-actions").GetVisualDescendants().OfType<Button>()
+                    .Single(button => button.Content as string == "Open folder");
+                Button OtherOpen() => Cell(otherRow, "git-actions").GetVisualDescendants().OfType<Button>()
+                    .Single(button => button.Content as string == "Open folder");
+                SameLeft(MainOpen(), OtherOpen());
+            }
+            AssertAligned();
+
+            Grid repoRow = Row(repositories[0]);
+            Grid otherRow = Row(worktrees[1]);
             Control statusCell = Cell(otherRow, "git-status-cell");
             Border[] visibleTags = [.. statusCell.GetVisualDescendants().OfType<Border>()
                 .Where(border => border.Classes.Contains("worktree-status") && border.IsEffectivelyVisible)];
@@ -406,6 +437,87 @@ public sealed class GitRepositoriesTests : IDisposable
             Control busyCell = Cell(repoRow, "git-status-cell");
             ProgressBar progress = busyCell.GetVisualDescendants().OfType<ProgressBar>().Single();
             Assert.True(Right(progress, window) <= Right(busyCell, window) + 0.75);
+            repositories[0].IsBusy = false;
+
+            void Show(int repositoriesShown, int worktreesShown)
+            {
+                foreach (var repository in repositories.Skip(repositoriesShown))
+                    vm.Repositories.Remove(repository);
+                foreach (var repository in repositories.Take(repositoriesShown).Where(r => !vm.Repositories.Contains(r)))
+                    vm.Repositories.Add(repository);
+                foreach (var worktree in worktrees.Skip(worktreesShown))
+                    vm.Worktrees.Remove(worktree);
+                foreach (var worktree in worktrees.Take(worktreesShown).Where(w => !vm.Worktrees.Contains(w)))
+                    vm.Worktrees.Add(worktree);
+                Settle();
+                AssertScrollState(repositoriesShown, worktreesShown);
+                AssertAligned();
+            }
+            Show(2, 2);
+            Show(12, 2);
+            Show(2, 12);
+            Show(12, 12);
+            Show(repositoryCount, worktreeCount);
+        }
+        finally
+        {
+            window.Close();
+            vm.Stop();
+        }
+    }, CancellationToken.None);
+
+    [Fact]
+    public Task DetailsToolbarButtonsMatchTheViewSelectorHeightAndTextLine() => _session.Dispatch(() =>
+    {
+        Application app = Application.Current!;
+        if (!app.Styles.OfType<FluentTheme>().Any())
+            app.Styles.Add(new FluentTheme());
+        if (!app.Styles.OfType<StyleInclude>().Any(s => s.Source?.OriginalString.EndsWith("Styles.Common.axaml") == true))
+        {
+            app.Styles.Add(new StyleInclude(new Uri("avares://UniGetUI/"))
+            {
+                Source = new Uri("avares://UniGetUI/Assets/Styles/Styles.Common.axaml"),
+            });
+        }
+
+        var vm = new GitRepositoriesViewModel(new GitRepositoryService(_git)) { IsGitMissing = true };
+        var repository = new GitRepositoryItemViewModel(Path.Combine(_testRoot, "clone"), null);
+        vm.Repositories.Add(repository);
+        vm.SelectedRepository = repository;
+        var view = new GitRepositoriesPage(vm);
+        var window = new Window { Width = 1000, Height = 700, Content = view };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            static double Top(Control control, Window root) => control.TranslatePoint(default, root)!.Value.Y;
+            static double Middle(Control control, Window root) => Top(control, root) + control.Bounds.Height / 2;
+            TextBlock Text(string text) => view.GetVisualDescendants().OfType<TextBlock>()
+                .Single(block => block.Text == text && block.IsEffectivelyVisible);
+
+            ListBoxItem segment = view.GetVisualDescendants().OfType<ListBoxItem>()
+                .First(item => item.Classes.Contains("segment-item"));
+            ListBox selector = segment.FindAncestorOfType<ListBox>()!;
+            Button reload = Text("Reload").FindAncestorOfType<Button>()!;
+            Button prune = Text("Prune missing").FindAncestorOfType<Button>()!;
+
+            foreach (Button button in new[] { reload, prune })
+            {
+                Assert.InRange(Math.Abs(Top(button, window) - Top(selector, window)), 0, 0.75);
+                Assert.InRange(Math.Abs(button.Bounds.Height - selector.Bounds.Height), 0, 0.75);
+            }
+            Assert.InRange(Math.Abs(Middle(Text("Reload"), window) - Middle(Text("Worktrees"), window)), 0, 1);
+            Assert.InRange(Math.Abs(Middle(Text("Prune missing"), window) - Middle(Text("Worktrees"), window)), 0, 1);
+
+            Border[] cards = [.. view.GetVisualDescendants().OfType<Border>()
+                .Where(border => border.Classes.Contains("git-card"))
+                .OrderBy(border => Top(border, window))];
+            Assert.Equal(2, cards.Length);
+            double gapAbove = Top(selector, window) - (Top(cards[0], window) + cards[0].Bounds.Height);
+            double gapBelow = Top(cards[1], window) - (Top(selector, window) + selector.Bounds.Height);
+            Assert.InRange(Math.Abs(gapAbove - gapBelow), 0, 0.75);
         }
         finally
         {
@@ -447,6 +559,21 @@ public sealed class GitRepositoriesTests : IDisposable
             var worktreeLabel = view.FindControl<TextBlock>("WorktreeSizeLabel")!;
             double repoRight = repoLabel.TranslatePoint(new Point(repoLabel.Bounds.Width, 0), window)!.Value.X;
             double worktreeRight = worktreeLabel.TranslatePoint(new Point(worktreeLabel.Bounds.Width, 0), window)!.Value.X;
+
+            double Center(Control control) =>
+                control.TranslatePoint(new Point(control.Bounds.Width / 2, 0), window)!.Value.X;
+            double TextCenter(TextBlock text) =>
+                text.TranslatePoint(new Point(text.Bounds.Width - text.DesiredSize.Width / 2, 0), window)!.Value.X;
+            foreach ((Button header, TextBlock label) in new[]
+            {
+                (repoHeader, repoLabel),
+                (worktreeHeader, worktreeLabel),
+                (view.FindControl<Button>("RepositoryNameSort")!, view.FindControl<TextBlock>("RepositoryNameLabel")!),
+                (view.FindControl<Button>("WorktreeNameSort")!, view.FindControl<TextBlock>("WorktreeNameLabel")!),
+            })
+            {
+                Assert.InRange(Math.Abs(Center(header) - TextCenter(label)), 0, 0.75);
+            }
 
             void Click(Button button)
             {
@@ -650,6 +777,34 @@ public sealed class GitRepositoriesTests : IDisposable
 
         Assert.Equal([first, grouped], GitRepositoriesViewModel.FindClones(root));
     }
+
+    [Fact]
+    public Task AddingAFolderWhenGitCannotStartShowsThatGitIsMissing() => DispatchAsync(async () =>
+    {
+        string folder = Path.Combine(_testRoot, "folder");
+        Directory.CreateDirectory(folder);
+        var vm = new GitRepositoriesViewModel(new GitRepositoryService(new GitRunner($"unigetui-missing-git-{Guid.NewGuid():N}")))
+        {
+            GitVersion = "git version 2.50.0",
+        };
+
+        try
+        {
+            await vm.AddPathsAsync([folder]);
+
+            Assert.True(vm.IsGitMissing);
+            Assert.Equal("", vm.GitVersion);
+            Assert.True(vm.Notice.IsOpen);
+            Assert.False(vm.Notice.IsClosable);
+            Assert.Equal(InfoBarSeverity.Error, vm.Notice.Severity);
+            Assert.Empty(vm.Repositories);
+            Assert.Empty(GitRepositoryList.Load());
+        }
+        finally
+        {
+            vm.Stop();
+        }
+    });
 
     [Fact]
     public Task AddingAWorktreeAddsItsMainClone() => DispatchAsync(async () =>

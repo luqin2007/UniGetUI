@@ -13,7 +13,7 @@ Solution entry points:
 The codebase follows a **layered, modular structure** with ~40 projects:
 
 - **`UniGetUI.Avalonia/`** - Avalonia entry point, AXAML pages, controls, and app shell (`Program.cs`, `Views/MainWindow.axaml`)
-- **`SharedAssets/`** - shared app icons, symbols, splash images, and utility scripts used by packaging
+- **`SharedAssets/`** - shared app icons, symbols, and utility scripts used by packaging
 - **`UniGetUI.Core.*`** - Shared infrastructure: `Logger`, `Settings`, `Tools` (includes `CoreTools.Translate()`), `IconEngine`, `LanguageEngine`
 - **`UniGetUI.PackageEngine.Interfaces`** - Contracts: `IPackageManager`, `IPackage`, `IManagerSource`, `IPackageDetails`
 - **`UniGetUI.PackageEngine.PackageManagerClasses`** - Base implementations: `PackageManager` (abstract), `Package`, helpers (`BasePkgDetailsHelper`, `BasePkgOperationHelper`, `BaseSourceHelper`)
@@ -91,12 +91,37 @@ installed version during an update check; the `.nupkg` URL comes from the regist
 and metadata comes from the version's page entry when the leaf carries no `catalogEntry`.
 None of this runs for a feed that has a flat container.
 
-On V2, Artifactory answers `GetUpdates()` with nothing unless `includeAllVersions` is true, and
-then truncates the list at 100 without a next link. So when every `GetUpdates()` batch of a
-source comes back empty, one `includeAllVersions=true` request tells "nothing is newer" (still
-empty: stop there) from "this server ignores the request", in which case each installed package
-is looked up with `FindPackagesById()?$filter=IsLatestVersion` (`IsAbsoluteLatestVersion` with
-pre-releases). V2 version lists follow `next` links, up to 50 pages.
+On V2, Artifactory's `GetUpdates()` cannot be trusted: it answers a batch of more than one id
+with nothing, even with `includeAllVersions=true`, and a single id only for some packages. A
+source whose responses carry `X-Artifactory-Id` or `X-JFrog-Version`, or the
+`http://jfrog.com/xmlns/nuget/` namespace in their body (which survives a proxy that strips
+headers), therefore skips `GetUpdates()` after its first answer, and on later checks for an hour,
+and each installed package is looked up by id instead.
+On other servers, when every `GetUpdates()` batch comes back empty, one `includeAllVersions=true`
+request tells "nothing is newer" (still empty: stop there) from "this server ignores the
+request", which leads to the same lookup by id.
+
+That lookup runs for several packages at once (`NuGetV3Client.MaxConcurrentRequests`); a failure
+looking up one package is logged against that package alone, and once the feed cannot be reached
+the remaining packages are skipped with one error instead of one each. It asks
+`FindPackagesById()?$filter=IsLatestVersion` (`IsAbsoluteLatestVersion` with
+pre-releases) without `semVerLevel`, because Artifactory ignores `IsLatestVersion` when
+`semVerLevel=2.0.0` is present. Every response is read as a version listing: the newest listed,
+eligible version above the installed one wins, and `next` links are followed, so a server that
+ignores the filter costs pages, not a wrong answer. Paging stops at a link already fetched or a
+page that adds no version, since some servers answer a paged link with the first page again.
+When the filtered request lists nothing for the id, the full
+`FindPackagesById()?semVerLevel=2.0.0` listing is read instead. Versions published in 1900 are
+unlisted and skipped. Packages no version of which is listed are named in one log line per
+source with whether credentials were sent; a response whose entries cannot be read is logged with
+its beginning. V2 version lists follow `next` links, up to 50 pages.
+
+V2 entries, in search and update results alike, are read without assuming one server's
+serialization: an `<entry>` may carry attributes, the data-service properties may use any
+namespace prefix, and an `Id` or `Version` missing from one place is taken from the other. Update
+results prefer the `Id`/`Version` elements; search prefers the `Packages(Id='…',Version='…')` link,
+as it always has, because galleries put the normalized version there and the original one in the
+element.
 
 ### Fallback behaviour
 
@@ -139,6 +164,34 @@ retried against a fabricated V2 endpoint. V2-only feeds never enter the V3 path 
 
 V3 has no `IsLatestVersion`, so the client picks "latest" itself using the comparator described
 in the next section.
+
+## Uv (uv tool)
+
+`UniGetUI.PackageEngine.Managers.Uv` (id `uv`) runs Astral's `uv tool` subcommand to manage
+Python CLI tools installed into uv's isolated tool environments.
+
+- The shared `UniGetUI.PackageEngine.Managers.Generic.PyPI` project backs both uv and Pip:
+  `PyPIIndexClient` serves the `/simple` project-name list and search matches, one
+  `pypi_simple_index.cache` file backs both managers, and the parsed names are held in memory
+  only while searches are being made (`MemoryCacheIdleLifetime`); `PyPIProjectClient` serves
+  latest-version lookups, and Pip keeps its own in-memory ETag cache of resolved versions on
+  top of it.
+  `PyPIProjectClient.ParseVersions` orders releases newest first, drops releases whose every
+  file is yanked, and drops pre-releases unless asked, so uv's version dropdown lists stable
+  releases only; uv's `ListVersionsForUpdateSelection` override keeps pre-releases available
+  to within-major update selection, as Pip does.
+- `uv python list --output-format json` is the interpreter catalogue; a row with a non-null
+  `path` is installed, one with a non-null `url` is downloadable. `UvPythonService` parses it
+  and `UvPkgOperationHelper.ListPythonInterpreters()` exposes it to the install-options dialog
+  through the `ManagerCapabilities.SupportsCustomPythonInterpreters` capability.
+- The Python a tool runs on is persisted as `InstallOptions.Uv_PythonRequest`,
+  `Uv_ManagedPython` (tri-state string, "" lets uv decide) and `Uv_NoPythonDownloads`;
+  `ApplyOperationOverrides` (called from the top of `PackageOperations.PerformOperation`, so
+  both the local and the agent-broker paths) copies them into `package.OverridenOptions`, and
+  `UvToolInstallRecords` remembers the original request so an upgrade reuses it.
+- Tests feed verbatim `uv` CLI output into the parsers and option plumbing (no process is
+  launched); the `UvToolInstallRecords.TestPathOverride` hook keeps the records file inside
+  the test sandbox.
 
 ## macOS installer packages (.pkg, .dmg and .zip)
 
@@ -243,13 +296,25 @@ the opposite way depending on the feed it came from:
 So the comparison is per-manager, not global. `IPackageManager.CompareVersions(a, b)` returns the
 usual negative/zero/positive, or `null` when two versions cannot be meaningfully compared:
 
-- **Default** (`PackageManager.CompareVersions`) - the numeric comparison above. Used by Scoop,
-  WinGet, Apt, Dnf, Pacman, Homebrew, vcpkg, Snap and Flatpak.
+- **Default** (`PackageManager.CompareVersions`) - the numeric comparison above. Used by WinGet,
+  Apt, Dnf, Homebrew, vcpkg, Snap and Flatpak. WinGet adds its approximate installed versions on
+  top: `< X` and `> X` (an installed version outside every range its manifests map) order by `X`,
+  then `< X` < `X` < `> X`, as WinGet's own `Version` does.
+- **`ScoopVersion`** in the Scoop manager project - a port of Scoop's own `Compare-Version`
+  (`lib/versions.ps1`), which is what `scoop status` uses to call an app outdated. A dash
+  revision stays newer (`7.1.2-35` > `7.1.2`), while a part matching `alpha|beta|rc|pre` ranks
+  below the release and labels compare as text, so `7.7.0-preview.5` < `7.7.0-rc.1` < `7.7.0`.
+  It returns `null` wherever Scoop reaches no verdict, including two `nightly` versions, and
+  never falls back to the default.
 - **`SemanticVersion`** in `UniGetUI.Core.Tools` - SemVer 2.0 with NuGet's fourth numeric segment
   allowed. Used by `BaseNuGet` (so Chocolatey, .NET Tool, Windows PowerShell and PowerShell 7),
   npm, Bun and Cargo.
 - **`PythonVersion`** in `UniGetUI.Core.Tools` - PEP 440, matching Python's packaging library.
-  Used by Pip.
+  Used by Pip and Uv.
+- **`AlpmVersion`** in the Pacman manager project - a port of libalpm's `alpm_pkg_vercmp`
+  (epoch, then version and release through rpmvercmp), so `1.0.1-1` is newer than `1.0-2` and an
+  epoch outranks any version. Used by Pacman and AUR. It accepts every string, so it never falls
+  back to the default.
 
 Each override falls back to the base implementation when its own parser rejects the input, so an
 unparseable version behaves exactly as it did before.
@@ -287,6 +352,20 @@ version (as an explicit `Version`, which WinGet passes as `--version`).
   update is launched or after its options are saved, and every update is checked again by
   `RefusalBeforeStart` before any pre-operation runs.
 
+## Third-party notices
+
+Every release ships `THIRD-PARTY-NOTICES.txt` and `.json` next to the binaries, generated from the
+build by `scripts/generate-third-party-notices.ps1` (a copy of RDM's license tool lives in
+`scripts/third-party-licenses/`, see its README). The About page and the TUI About dialog read the
+JSON through `ThirdPartyNotices` in `UniGetUI.Core.Data`; there is no hand-maintained license list.
+
+- A new NuGet package is picked up on its own; content no build output describes (a font, an icon
+  set, a file copied without metadata) goes in `config/manual-components*.json`.
+- Bumping `Devolutions.Pinget.Cli.Rust` requires running `Update-PingetCrates.ps1`, or the release
+  fails: pinget's Rust crates are listed from a file generated for its exact version.
+- Never commit a notices file generated locally to `src/UniGetUI.Avalonia/ThirdPartyNotices/`; a
+  release opens the pull request that updates it.
+
 ## Build & Test
 
 ```shell
@@ -303,10 +382,18 @@ dotnet publish src/UniGetUI.Avalonia/UniGetUI.Avalonia.csproj /p:Configuration=R
 - Self-contained, publish-trimmed (partial), Windows App SDK self-contained
 - Tests use **xUnit** (`[Fact]`, `Assert.*`)
 
+Windows release installers must be signed **during** Inno Setup compilation: `SignTool=azsign`
+and `SignedUninstaller=yes` sign both the temporary setup engine and the final `.exe`.
+Only local builds, test fixtures and dry runs pass `/DUnsignedInstaller`. Before upload,
+`scripts/verify-inno-signatures.ps1` verifies both images against the signed app host for
+that architecture; signing only the outer file breaks installs under Smart App Control.
+
 The `.NET Tests` workflow runs the Windows build/tests, the full-trim NativeAOT publish and,
 on Ubuntu, the Linux and macOS self-update tests (`test-linux-self-update`, which the Windows
 job reports as skipped) in parallel jobs. `test-codebase` is the aggregate gate and requires
-all three to succeed.
+all three to succeed. That Ubuntu job also runs `LinuxDesktopEntryTests` from `UniGetUI.Tests`,
+which builds for the portable framework off Windows; a test there that needs a Windows-only
+manager goes under `#if WINDOWS`.
 The test job builds once with two MSBuild nodes and runs the complete suite with
 `--no-build /m:1`; keep test hosts serial because suites share on-disk state. NativeAOT
 already checks full trimming, so do not add a second warning-only full-trim publish.

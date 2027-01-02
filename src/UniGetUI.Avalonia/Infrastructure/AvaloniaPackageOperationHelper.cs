@@ -15,9 +15,13 @@ using UniGetUI.PackageEngine;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.ManagerClasses.Classes;
+#if !WINDOWS
+using UniGetUI.PackageEngine.Managers.HomebrewManager;
+#endif
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
+using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageOperations;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.WingetManager;
@@ -34,6 +38,9 @@ internal static class AvaloniaPackageOperationHelper
     public static Task<IReadOnlyList<AbstractOperation>> UpdateAllAsync(bool background = false)
         => UpdatePackagesAsync(UpgradablePackagesLoader.Instance.Packages.ToList(), background);
 
+    public static Task<IReadOnlyList<AbstractOperation>> UpdateInBackgroundAsync(IReadOnlyList<IPackage> packages)
+        => UpdatePackagesAsync(packages, background: true);
+
     public static Task<IReadOnlyList<AbstractOperation>> UpdateAllForManagerAsync(string managerName)
         => UpdatePackagesAsync(UpgradablePackagesLoader.Instance.Packages
             .Where(p => p.Manager.Id.Equals(managerName, StringComparison.OrdinalIgnoreCase))
@@ -43,6 +50,7 @@ internal static class AvaloniaPackageOperationHelper
         IReadOnlyList<IPackage> packages, bool background = false)
     {
         List<AbstractOperation> started = [];
+        List<(IPackage Package, InstallOptions Options)> candidates = [];
         foreach (var listed in packages)
         {
             var pkg = await UpgradablePackagesLoader.Instance.ResolveSkippedMajorUpdateAsync(listed);
@@ -50,15 +58,47 @@ internal static class AvaloniaPackageOperationHelper
             var opts = await InstallOptionsFactory.LoadApplicableAsync(pkg);
             if (PackageOperation.HasPendingOperation(pkg, OperationType.Update)) continue;
             if (PackageOperation.IsLeftOutOfBulkUpdates(pkg, opts)) continue;
-            var op = new UpdatePackageOperation(pkg, opts) { IsBackgroundOperation = background };
-            op.OperationSucceeded += (_, _) => TelemetryHandler.UpdatePackage(pkg, TEL_OP_RESULT.SUCCESS);
-            op.OperationFailed += (_, _) => TelemetryHandler.UpdatePackage(pkg, TEL_OP_RESULT.FAILED);
+            candidates.Add((pkg, opts));
+        }
+
+        IReadOnlySet<IPackage> batched = RegisterHomebrewUpdateBatches(candidates, background);
+        foreach (var candidate in candidates)
+        {
+            var op = new UpdatePackageOperation(
+                candidate.Package,
+                candidate.Options,
+                IgnoreParallelInstalls: batched.Contains(candidate.Package)
+            )
+            { IsBackgroundOperation = background };
+            op.OperationSucceeded += (_, _) => TelemetryHandler.UpdatePackage(candidate.Package, TEL_OP_RESULT.SUCCESS);
+            op.OperationFailed += (_, _) => TelemetryHandler.UpdatePackage(candidate.Package, TEL_OP_RESULT.FAILED);
             AvaloniaOperationRegistry.Add(op);
             _ = op.MainThread();
             started.Add(op);
         }
-
         return started;
+    }
+
+    internal static IReadOnlySet<IPackage> RegisterHomebrewUpdateBatches(
+        IEnumerable<(IPackage Package, InstallOptions Options)> updates,
+        bool background = false
+    )
+    {
+        HashSet<IPackage> registered = new(ReferenceEqualityComparer.Instance);
+#if WINDOWS
+        return registered;
+#else
+        if (background)
+            return registered;
+
+        foreach (var group in updates.Where(update => update.Package.Manager is Homebrew)
+            .GroupBy(update => (Homebrew)update.Package.Manager))
+        {
+            registered.UnionWith(group.Key.RegisterUpdateBatches([.. group]));
+        }
+
+        return registered;
+#endif
     }
 
     public static async Task UpdateForIdAsync(string packageId)
@@ -142,7 +182,7 @@ internal static class AvaloniaPackageOperationHelper
             ? CoreTools.MakeValidFileName(extension[1..])
             : "exe";
 
-        var file = await win.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        var file = await NativePickerTracker.Track(win.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
             SuggestedFileName = suggestedName,
             SuggestedStartLocation = await GetDefaultDownloadFolderAsync(win),
@@ -154,7 +194,7 @@ internal static class AvaloniaPackageOperationHelper
                 new FilePickerFileType(CoreTools.Translate("Compressed file")) { Patterns = ["*.zip"] },
                 new FilePickerFileType(CoreTools.Translate("MSIX")) { Patterns = ["*.msix"] },
             ],
-        });
+        }));
 
         var path = file?.TryGetLocalPath();
         if (path is null) return;
@@ -195,11 +235,11 @@ internal static class AvaloniaPackageOperationHelper
 
         if (eligible.Count == 0) return;
 
-        var folders = await win.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        var folders = await NativePickerTracker.Track(win.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
             AllowMultiple = false,
             SuggestedStartLocation = await GetDefaultDownloadFolderAsync(win),
-        });
+        }));
 
         var folder = folders.FirstOrDefault();
         var outputPath = folder?.TryGetLocalPath();
@@ -230,11 +270,11 @@ internal static class AvaloniaPackageOperationHelper
         TEL_InstallReferral referral,
         MainWindow win)
     {
-        var folders = await win.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        var folders = await NativePickerTracker.Track(win.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
             AllowMultiple = false,
             SuggestedStartLocation = await GetDefaultDownloadFolderAsync(win),
-        });
+        }));
         var folder = folders.FirstOrDefault();
         var outputPath = folder?.TryGetLocalPath();
         if (outputPath is null) return;

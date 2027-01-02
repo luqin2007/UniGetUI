@@ -154,8 +154,30 @@ namespace UniGetUI.PackageEngine.Managers.BunManager
 
             p.WaitForExit();
             logger.Close(p.ExitCode);
+            ThrowIfListingFailed(p.ExitCode, strErr, globalDir);
             return result;
         }
+
+        // Bun exits 1 with "missing lockfile" when the global package.json has never been installed
+        // into; that means nothing is installed, not a failed listing.
+        internal void ThrowIfListingFailed(int exitCode, string error, string globalDir)
+        {
+            if (exitCode == 0
+                || (exitCode == 1
+                    && error.Contains("missing lockfile", StringComparison.OrdinalIgnoreCase)
+                    && !HasGlobalLockfile(globalDir)))
+                return;
+
+            var failure = new InvalidOperationException(
+                $"{Name} exited with code {exitCode} while listing packages: {error.Trim()}"
+            );
+            Logger.Warn(failure.Message);
+            PackageListingScope.ReportIncomplete(failure);
+        }
+
+        internal static bool HasGlobalLockfile(string globalDir) =>
+            File.Exists(Path.Combine(globalDir, "bun.lock"))
+            || File.Exists(Path.Combine(globalDir, "bun.lockb"));
 
         protected override IReadOnlyList<Package> GetInstalledPackages_UnSafe()
         {
@@ -201,11 +223,12 @@ namespace UniGetUI.PackageEngine.Managers.BunManager
             string strContents = stdoutTask.Result;
             logger.AddToStdOut(strContents);
 
-            Packages.AddRange(ParseInstalledPackages(strContents, DefaultSource, this, new OverridenInstallationOptions(PackageScope.Global)));
+            Packages.AddRange(ParseInstalledPackages(strContents, DefaultSource, this, new OverridenInstallationOptions(PackageScope.Global), globalDir));
 
             logger.AddToStdErr(stderrTask.Result);
             p.WaitForExit();
             logger.Close(p.ExitCode);
+            ThrowIfListingFailed(p.ExitCode, stderrTask.Result, globalDir);
 
             return Packages;
         }
@@ -350,7 +373,8 @@ namespace UniGetUI.PackageEngine.Managers.BunManager
             string output,
             IManagerSource source,
             IPackageManager manager,
-            OverridenInstallationOptions options)
+            OverridenInstallationOptions options,
+            string? globalDir = null)
         {
             List<Package> packages = [];
 
@@ -373,10 +397,26 @@ namespace UniGetUI.PackageEngine.Managers.BunManager
                 if (string.IsNullOrWhiteSpace(packageName) || string.IsNullOrWhiteSpace(version)) continue;
 
                 packages.Add(new Package(CoreTools.FormatAsName(packageName), packageName, version,
-                    source, manager, options));
+                    source, manager, options)
+                {
+                    InstallLocation = globalDir is null ? null : ModuleLocation(globalDir, packageName),
+                });
             }
 
             return packages;
+        }
+
+        // A module's folder under a node_modules directory, or null for a name that would leave it.
+        internal static string? ModuleLocation(string packagesDirectory, string packageName)
+        {
+            string[] parts = packageName.Split('/');
+            bool scoped = parts.Length == 2 && parts[0].StartsWith('@') && parts[0].Length > 1;
+            if (IPackage.NormalizeInstallLocation(packagesDirectory) is not { } root
+                || !(parts.Length == 1 || scoped)
+                || parts.Any(part => part is "" or "." or ".." || part.IndexOfAny(['\\', ':', '\0']) >= 0))
+                return null;
+
+            return IPackage.NormalizeInstallLocation($@"{root.TrimEnd('\\')}\node_modules\{string.Join('\\', parts)}");
         }
 
         /// <summary>

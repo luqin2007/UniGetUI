@@ -19,8 +19,10 @@ using UniGetUI.Avalonia.Views.Controls;
 using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
 using UniGetUI.Interface.Telemetry;
+using UniGetUI.PackageEngine;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
+using UniGetUI.PackageEngine.Interfaces.ManagerProviders;
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
@@ -57,6 +59,8 @@ public struct PackagesPageData
     public bool DisableReload;
 
     public OperationType PageRole;
+    // Discover sets it: a Price column is offered while an enabled manager reports prices.
+    public bool ShowsPrices;
     public AbstractPackageLoader Loader;
 
     public string PageName;
@@ -158,6 +162,7 @@ public partial class PackagesPageViewModel : ViewModelBase
     public readonly bool RoleIsUpdateLike;
     public bool SimilarSearchEnabled { get; private set; }
     public readonly bool OptionalColumnsAvailable;
+    private readonly bool _showsPrices;
     // Settable so a page can say why it is empty; takes effect on the next list update.
     public string NoPackagesText { get; set; }
     public readonly string NoMatchesText;
@@ -250,6 +255,7 @@ public partial class PackagesPageViewModel : ViewModelBase
     [ObservableProperty] private bool _installerHostColumnVisible;
     [ObservableProperty] private bool _downloadSizeColumnVisible;
     [ObservableProperty] private bool _releaseDateColumnVisible;
+    [ObservableProperty] private bool _priceColumnVisible;
     [ObservableProperty] private bool _columnsFitToWindow;
     [ObservableProperty] private bool _reloadButtonVisible;
     [ObservableProperty] private string _reloadButtonTooltip = "";
@@ -270,6 +276,7 @@ public partial class PackagesPageViewModel : ViewModelBase
     [ObservableProperty] private string _installerHostHeaderText = "";
     [ObservableProperty] private string _downloadSizeHeaderText = "";
     [ObservableProperty] private string _releaseDateHeaderText = "";
+    [ObservableProperty] private string _priceHeaderText = "";
 
     // ─── Collections ──────────────────────────────────────────────────────────
     public ObservablePackageCollection FilteredPackages { get; } = new();
@@ -334,6 +341,7 @@ public partial class PackagesPageViewModel : ViewModelBase
         SimilarSearchEnabled = !data.DisableSuggestedResultsRadio;
         RoleIsUpdateLike = data.PageRole == OperationType.Update;
         OptionalColumnsAvailable = data.PageRole != OperationType.Uninstall;
+        _showsPrices = data.ShowsPrices;
         LoadColumnLayout();
         ColumnLayoutChanged += LoadColumnLayout;
         ReloadButtonVisible = !DisableReload;
@@ -366,10 +374,12 @@ public partial class PackagesPageViewModel : ViewModelBase
 
         // Restore per-page sort preferences (default: Name, ascending).
         int savedSortField = Settings.GetDictionaryItem<string, int>(Settings.K.PackageListSortFieldIndex, PageName);
-        if (savedSortField is < 0 or > 6
+        if (savedSortField is < 0 or > 8
             || (savedSortField is 3 && !RoleIsUpdateLike)
             || (savedSortField is 5 && !DownloadSizeColumnVisible)
-            || (savedSortField is 6 && !ReleaseDateColumnVisible))
+            || (savedSortField is 6 && !ReleaseDateColumnVisible)
+            || (savedSortField is 7 && !InstallerHostColumnVisible)
+            || (savedSortField is 8 && !PriceColumnVisible))
             savedSortField = 0;
         SortFieldIndex = savedSortField;
         SortAscending = !Settings.GetDictionaryItem<string, bool>(Settings.K.PackageListSortDescending, PageName);
@@ -380,7 +390,7 @@ public partial class PackagesPageViewModel : ViewModelBase
             Loader_StartedLoading(this, EventArgs.Empty);
         else
         {
-            Loader_FinishedLoading(this, EventArgs.Empty);
+            Loader_FinishedLoading(this, PackageLoadFinishedEventArgs.For(Loader.LoadIsListingOnly));
             FilterPackages();
         }
         Loader_PackagesChanged(this, new(false, [], []));
@@ -536,6 +546,10 @@ public partial class PackagesPageViewModel : ViewModelBase
         await dialog.ShowDialog(owner);
     }
 
+    // The installed loader keeps scope-distinct installations apart, so its rows must be matched the same way.
+    private long RowIdentity(IPackage package) =>
+        Loader is InstalledPackagesLoader ? package.GetInstalledIdentityHash() : package.GetVersionedHash();
+
     // ─── Loader events ────────────────────────────────────────────────────────
     private void Loader_PackagesChanged(object? sender, PackagesChangedEvent e)
     {
@@ -550,14 +564,14 @@ public partial class PackagesPageViewModel : ViewModelBase
             var added = new List<PackageWrapper>();
             foreach (var pkg in e.AddedPackages)
             {
-                if (_wrappedPackages.Any(w => w.Package.GetVersionedHash() == pkg.GetVersionedHash())) continue;
+                if (_wrappedPackages.Any(w => RowIdentity(w.Package) == RowIdentity(pkg))) continue;
                 var wrapper = new PackageWrapper(pkg, this);
                 _wrappedPackages.Add(wrapper);
                 added.Add(wrapper);
                 AddPackageToSourcesList(pkg);
             }
             var toRemove = _wrappedPackages
-                .Where(w => e.RemovedPackages.Any(r => r.GetVersionedHash() == w.Package.GetVersionedHash()))
+                .Where(w => e.RemovedPackages.Any(r => RowIdentity(r) == RowIdentity(w.Package)))
                 .ToList();
             foreach (var wrapper in toRemove) { wrapper.Dispose(); _wrappedPackages.Remove(wrapper); }
 
@@ -582,13 +596,23 @@ public partial class PackagesPageViewModel : ViewModelBase
         if (!Loader.IsLoading) StartRowValuePreload();
     }
 
-    private void Loader_FinishedLoading(object? sender, EventArgs e)
+    /// <summary>
+    /// Whether the load <see cref="PackagesLoaded"/> last reported was a listing-only one (a remote
+    /// rescan), captured when it finished so a load started since cannot change the answer.
+    /// </summary>
+    public bool LastLoadWasListingOnly { get; private set; }
+
+    private void Loader_FinishedLoading(object? sender, PackageLoadFinishedEventArgs e) =>
+        OnLoaderFinished(e.ListingOnly);
+
+    private void OnLoaderFinished(bool listingOnly)
     {
         if (!Dispatcher.UIThread.CheckAccess())
         {
-            Dispatcher.UIThread.Post(() => Loader_FinishedLoading(sender, e));
+            Dispatcher.UIThread.Post(() => OnLoaderFinished(listingOnly));
             return;
         }
+        LastLoadWasListingOnly = listingOnly;
         IsLoading = Loader.IsLoading;
         _lastLoadTime = DateTime.Now;
         // Also called from the constructor before any load has run: only a finished load counts
@@ -615,6 +639,8 @@ public partial class PackagesPageViewModel : ViewModelBase
                 => wrapper => wrapper.EnsureDownloadSizeLoadedAsync(),
             ObservablePackageCollection.Sorter.ReleaseDate when ReleaseDateColumnVisible
                 => wrapper => wrapper.EnsureReleaseDateLoadedAsync(),
+            ObservablePackageCollection.Sorter.InstallerHost when InstallerHostColumnVisible
+                => wrapper => wrapper.EnsureInstallerHostLoadedAsync(),
             _ => null,
         };
         if (load is null) return;
@@ -755,13 +781,18 @@ public partial class PackagesPageViewModel : ViewModelBase
         }
     }
 
+    public event Action? FilteredPackagesRebuilding;
+    public event Action? FilteredPackagesRebuilt;
+
     public void FilterPackages()
     {
         var filter = BuildPackageFilter(out string query);
         var results = FilteredPackages.ApplyToList(_wrappedPackages.Where(filter)).ToList();
 
+        FilteredPackagesRebuilding?.Invoke();
         FilteredPackages.Clear();
         foreach (var w in results) FilteredPackages.Add(w);
+        FilteredPackagesRebuilt?.Invoke();
 
         UpdateFilteredState(query);
     }
@@ -855,21 +886,53 @@ public partial class PackagesPageViewModel : ViewModelBase
         4 => "Source",
         5 => "Download size",
         6 => "Release date",
+        7 => "Installer host",
+        8 => "Price",
         _ => "Name",
     });
 
+    public static ObservablePackageCollection.Sorter SorterForIndex(int index) => index switch
+    {
+        1 => ObservablePackageCollection.Sorter.Id,
+        2 => ObservablePackageCollection.Sorter.Version,
+        3 => ObservablePackageCollection.Sorter.NewVersion,
+        4 => ObservablePackageCollection.Sorter.Source,
+        5 => ObservablePackageCollection.Sorter.DownloadSize,
+        6 => ObservablePackageCollection.Sorter.ReleaseDate,
+        7 => ObservablePackageCollection.Sorter.InstallerHost,
+        8 => ObservablePackageCollection.Sorter.Price,
+        _ => ObservablePackageCollection.Sorter.Name,
+    };
+
+    public static int? SortIndexForColumn(string? column) => column switch
+    {
+        NameColumn => 0,
+        IdColumn => 1,
+        VersionColumn => 2,
+        NewVersionColumn => 3,
+        SourceColumn => 4,
+        DownloadSizeColumn => 5,
+        ReleaseDateColumn => 6,
+        InstallerHostColumn => 7,
+        PriceColumn => 8,
+        _ => null,
+    };
+
+    public void ToggleSort(int index)
+    {
+        if (SortFieldIndex == index)
+        {
+            SortAscending = !SortAscending;
+            return;
+        }
+
+        SortAscending = true;
+        SortFieldIndex = index;
+    }
+
     partial void OnSortFieldIndexChanged(int value)
     {
-        FilteredPackages.SortBy(value switch
-        {
-            1 => ObservablePackageCollection.Sorter.Id,
-            2 => ObservablePackageCollection.Sorter.Version,
-            3 => ObservablePackageCollection.Sorter.NewVersion,
-            4 => ObservablePackageCollection.Sorter.Source,
-            5 => ObservablePackageCollection.Sorter.DownloadSize,
-            6 => ObservablePackageCollection.Sorter.ReleaseDate,
-            _ => ObservablePackageCollection.Sorter.Name,
-        });
+        FilteredPackages.SortBy(SorterForIndex(value));
         OnPropertyChanged(nameof(SortFieldName));
         FilterPackages();
         StartRowValuePreload();
@@ -884,6 +947,7 @@ public partial class PackagesPageViewModel : ViewModelBase
     public const string InstallerHostColumn = "InstallerHost";
     public const string DownloadSizeColumn = "DownloadSize";
     public const string ReleaseDateColumn = "ReleaseDate";
+    public const string PriceColumn = "Price";
 
     private static event Action? ColumnLayoutChanged;
 
@@ -900,8 +964,9 @@ public partial class PackagesPageViewModel : ViewModelBase
         InstallerHostColumnVisible = OptionalColumnsAvailable && Settings.Get(Settings.K.ShowInstallerHostColumn);
         DownloadSizeColumnVisible = OptionalColumnsAvailable && Settings.Get(Settings.K.ShowDownloadSizeColumn);
         ReleaseDateColumnVisible = OptionalColumnsAvailable && Settings.Get(Settings.K.ShowReleaseDateColumn);
+        PriceColumnVisible = PriceColumnAvailable && !ColumnHidden(PriceColumn);
         if (!IdColumnVisible && !VersionColumnVisible && !NewVersionHeaderVisible && !SourceColumnVisible
-            && !InstallerHostColumnVisible && !DownloadSizeColumnVisible && !ReleaseDateColumnVisible)
+            && !InstallerHostColumnVisible && !DownloadSizeColumnVisible && !ReleaseDateColumnVisible && !PriceColumnVisible)
             NameColumnVisible = true;
         ColumnsFitToWindow = !Settings.Get(Settings.K.DisablePackageListColumnAutoFit);
     }
@@ -942,6 +1007,26 @@ public partial class PackagesPageViewModel : ViewModelBase
     {
         if (!value && SortFieldIndex == 6) SortFieldIndex = 0;
     }
+
+    partial void OnInstallerHostColumnVisibleChanged(bool value)
+    {
+        if (!value && SortFieldIndex == 7) SortFieldIndex = 0;
+    }
+
+    partial void OnPriceColumnVisibleChanged(bool value)
+    {
+        if (!value && SortFieldIndex == 8) SortFieldIndex = 0;
+    }
+
+    // Discover offers a Price column while at least one enabled manager reports prices.
+    public bool PriceColumnAvailable =>
+        _showsPrices && PEInterface.Managers.Any(m => m is IPackagePriceProvider && m.IsEnabled());
+
+    /// <summary>
+    /// Called when a manager is turned on or off, so open pages offer or drop the columns that
+    /// depend on it.
+    /// </summary>
+    public static void NotifyManagersChanged() => ColumnLayoutChanged?.Invoke();
 
     partial void OnSortAscendingChanged(bool value)
     {
@@ -1040,11 +1125,11 @@ public partial class PackagesPageViewModel : ViewModelBase
             };
             NodesForSources.TryAdd(source, item);
 
-            if (source.IsVirtualManager)
+            if (source.IsVirtualManager && source is not UnavailableSource)
             {
                 item.IsSelected = RememberedSelection(item.SelectionKey) ?? _localPackagesNode.IsSelected;
                 item.PropertyChanged += OnRootSourceNodePropertyChanged;
-                _localPackagesNode.Children.Add(item);
+                InsertSourceNode(_localPackagesNode.Children, item);
                 if (!GetAllSourceNodes().Contains(_localPackagesNode))
                 {
                     AddRootSourceNode(_localPackagesNode);
@@ -1056,7 +1141,7 @@ public partial class PackagesPageViewModel : ViewModelBase
                 var rootNode = RootNodeForManager[source.Manager];
                 item.IsSelected = RememberedSelection(item.SelectionKey) ?? rootNode.IsSelected;
                 item.PropertyChanged += OnRootSourceNodePropertyChanged;
-                rootNode.Children.Add(item);
+                InsertSourceNode(rootNode.Children, item);
             }
         }
     }
@@ -1092,7 +1177,24 @@ public partial class PackagesPageViewModel : ViewModelBase
     private void AddRootSourceNode(SourceTreeNode node)
     {
         node.PropertyChanged += OnRootSourceNodePropertyChanged;
-        SourceNodes.Add(node);
+        InsertSourceNode(SourceNodes, node);
+    }
+
+    private void InsertSourceNode(AvaloniaList<SourceTreeNode> nodes, SourceTreeNode node)
+    {
+        int index = 0;
+        while (index < nodes.Count && CompareSourceNodes(nodes[index], node) <= 0)
+            index++;
+        nodes.Insert(index, node);
+    }
+
+    private int CompareSourceNodes(SourceTreeNode a, SourceTreeNode b)
+    {
+        bool aIsLocal = ReferenceEquals(a, _localPackagesNode);
+        bool bIsLocal = ReferenceEquals(b, _localPackagesNode);
+        if (aIsLocal != bIsLocal)
+            return aIsLocal ? 1 : -1;
+        return string.Compare(a.PackageName, b.PackageName, StringComparison.CurrentCultureIgnoreCase);
     }
 
     private void OnRootSourceNodePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -1204,6 +1306,7 @@ public partial class PackagesPageViewModel : ViewModelBase
         InstallerHostHeaderText = isList ? CoreTools.Translate("Installer host") : "";
         DownloadSizeHeaderText = isList ? CoreTools.Translate("Download size") : "";
         ReleaseDateHeaderText = isList ? CoreTools.Translate("Release date") : "";
+        PriceHeaderText = isList ? CoreTools.Translate("Price") : "";
     }
 
     public bool IsListViewMode => ViewMode == PackageViewMode.List;
@@ -1346,6 +1449,8 @@ public partial class PackagesPageViewModel : ViewModelBase
     [RelayCommand] private void SortBySource() => SortFieldIndex = 4;
     [RelayCommand] private void SortByDownloadSize() => SortFieldIndex = 5;
     [RelayCommand] private void SortByReleaseDate() => SortFieldIndex = 6;
+    [RelayCommand] private void SortByInstallerHost() => SortFieldIndex = 7;
+    [RelayCommand] private void SortByPrice() => SortFieldIndex = 8;
     [RelayCommand] private void SetSortAscending() => SortAscending = true;
     [RelayCommand] private void SetSortDescending() => SortAscending = false;
 

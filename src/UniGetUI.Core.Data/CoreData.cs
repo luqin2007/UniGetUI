@@ -411,6 +411,15 @@ namespace UniGetUI.Core.Data
         public static string ElevatorArgs = "";
 
         /// <summary>
+        /// The askpass helper UniGetUI wrote for its own sudo elevator, or "" when it uses none
+        /// or one the user configured. Managers with their own password prompt may replace it.
+        /// </summary>
+        public static string ElevatorAskpassPath = "";
+
+        public static IReadOnlyList<string> ElevatorArgumentVector =>
+            ElevatorArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        /// <summary>
         /// This method will return the most appropriate data directory.
         /// If the new directory exists, it will be used.
         /// If the new directory does not exist, but the old directory does, it will be moved to the new location, and the new location will be used.

@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.RegularExpressions;
 using UniGetUI.PackageEngine.ManagerClasses.Manager;
 using UniGetUI.PackageEngine.Managers.AptManager;
+using UniGetUI.PackageEngine.Managers.AurManager;
 using UniGetUI.PackageEngine.Managers.BunManager;
 using UniGetUI.PackageEngine.Managers.CargoManager;
 using UniGetUI.PackageEngine.Managers.DnfManager;
@@ -9,13 +10,16 @@ using UniGetUI.PackageEngine.Managers.DotNetManager;
 using UniGetUI.PackageEngine.Managers.FlatpakManager;
 using UniGetUI.PackageEngine.Managers.HomebrewManager;
 using UniGetUI.PackageEngine.Managers.MacPkgManager;
+using UniGetUI.PackageEngine.Managers.MacPortsManager;
 using UniGetUI.PackageEngine.Managers.NpmManager;
 using UniGetUI.PackageEngine.Managers.PacmanManager;
 using UniGetUI.PackageEngine.Managers.PipManager;
 using UniGetUI.PackageEngine.Managers.SnapManager;
+using UniGetUI.PackageEngine.Managers.UvManager;
 using UniGetUI.PackageEngine.Managers.VcpkgManager;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.ChocolateyManager;
+using UniGetUI.PackageEngine.Managers.MicrosoftStoreManager;
 using UniGetUI.PackageEngine.Managers.PowerShell7Manager;
 using UniGetUI.PackageEngine.Managers.PowerShellManager;
 using UniGetUI.PackageEngine.Managers.ScoopManager;
@@ -32,9 +36,10 @@ public class ManagerSetupGuideTests
     private static readonly Lazy<PackageManager[]> Managers = new(() =>
     [
         new Npm(), new Bun(), new Pip(), new Cargo(), new Vcpkg(), new DotNet(),
-        new Homebrew(), new MacPkg(), new Apt(), new Dnf(), new Pacman(), new Snap(), new Flatpak(),
+        new Uv(),
+        new Homebrew(), new MacPkg(), new MacPorts(), new Apt(), new Dnf(), new Pacman(), new Aur(), new Snap(), new Flatpak(),
 #if WINDOWS
-        new WinGet(), new Scoop(), new Chocolatey(), new WinInstaller(), new PowerShell(), new PowerShell7(),
+        new WinGet(), new MicrosoftStore(), new Scoop(), new Chocolatey(), new WinInstaller(), new PowerShell(), new PowerShell7(),
 #endif
     ]);
 
@@ -137,9 +142,11 @@ public class ManagerSetupGuideTests
     [Theory]
     [InlineData("Homebrew")]
     [InlineData("Pkg")]
+    [InlineData("MacPorts")]
     [InlineData("Apt")]
     [InlineData("Dnf")]
     [InlineData("Pacman")]
+    [InlineData("AUR")]
     [InlineData("Snap")]
     [InlineData("Flatpak")]
     public void ManagersThatDoNotRunOnWindowsOfferNoWindowsCommand(string name)
@@ -150,6 +157,7 @@ public class ManagerSetupGuideTests
 #if WINDOWS
     [Theory]
     [InlineData("Winget")]
+    [InlineData("MicrosoftStore")]
     [InlineData("Scoop")]
     [InlineData("Chocolatey")]
     [InlineData("Installer")]

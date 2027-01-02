@@ -7,13 +7,16 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using UniGetUI.Avalonia.ViewModels;
+using UniGetUI.Avalonia.Views;
 using UniGetUI.Core.Logging;
 using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
 using UniGetUI.Interface;
 using UniGetUI.PackageEngine.Classes.Packages.Classes;
 using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.Operations.History;
+using UniGetUI.PackageEngine.Operations.Reboot;
 using UniGetUI.PackageOperations;
 
 namespace UniGetUI.Avalonia.Infrastructure;
@@ -54,6 +57,9 @@ public static class AvaloniaOperationRegistry
                 Operations.Add(op);
                 OperationViewModels.Add(vm);
             }
+
+            // A queued operation must not start in efficiency mode.
+            BackgroundEfficiencyMode.Refresh();
         });
 
         op.OperationStarting += (_, _) =>
@@ -115,7 +121,8 @@ public static class AvaloniaOperationRegistry
     public static void RetryFailed()
     {
         var failed = OperationViewModels
-            .Where(vm => vm.Operation.Status is OperationStatus.Failed)
+            .Where(vm => vm.Operation.Status is OperationStatus.Failed
+                && PackageOperation.IsWorthRetryingInBulk(vm.Operation))
             .ToList();
         foreach (var vm in failed)
             vm.Operation.Retry(AbstractOperation.RetryMode.Retry);
@@ -198,6 +205,9 @@ public static class AvaloniaOperationRegistry
 
     private static void UpdateTrayStatus()
     {
+        // Runs whenever an operation is added, removed or changes status.
+        BackgroundEfficiencyMode.Refresh();
+
         if (Application.Current?.ApplicationLifetime
                 is IClassicDesktopStyleApplicationLifetime { MainWindow: UniGetUI.Avalonia.Views.MainWindow mw })
             mw.UpdateSystemTrayStatus();
@@ -263,6 +273,49 @@ public static class AvaloniaOperationRegistry
 
         if (OperatingSystem.IsWindows()) WindowsAppNotificationBridge.ShowError(op);
         else if (OperatingSystem.IsMacOS()) MacOsNotificationBridge.ShowError(op);
+
+        if (op is PackageOperation packageOperation && PackageOperation.CanRetryClosingLockingApps(packageOperation))
+            ShowCloseLockingAppsToast(packageOperation, title, message);
+    }
+
+    private static void ShowCloseLockingAppsToast(PackageOperation op, string title, string message)
+    {
+        if (MainWindow.Instance is not { } mainWindow)
+            return;
+
+        InfoBarViewModel? toast = null;
+        EventHandler<OperationStatus>? onStatusChanged = null;
+        onStatusChanged = (_, status) =>
+        {
+            if (status is OperationStatus.Failed)
+                return;
+            op.StatusChanged -= onStatusChanged;
+            if (toast is not null)
+                Dispatcher.UIThread.Post(() => mainWindow.DismissToast(toast));
+        };
+
+        toast = mainWindow.ShowActionToast(
+            title,
+            message,
+            CoreTools.Translate("Close them and retry"),
+            () =>
+            {
+                op.StatusChanged -= onStatusChanged;
+                if (op.Status is OperationStatus.Failed && PackageOperation.CanRetryClosingLockingApps(op))
+                    op.Retry(AbstractOperation.RetryMode.Retry_CloseLockingApps);
+            },
+            secondaryActionText: RetryAfterRestartService.CanQueue(op) || RetryAfterRestartService.IsQueued(op)
+                ? CoreTools.Translate("Retry after the next restart")
+                : null,
+            secondaryAction: () =>
+            {
+                op.StatusChanged -= onStatusChanged;
+                if (op.Status is OperationStatus.Failed)
+                    RetryAfterRestartService.Queue(op);
+            },
+            onClosed: () => op.StatusChanged -= onStatusChanged
+        );
+        op.StatusChanged += onStatusChanged;
     }
 
     private static string StatusStringFor(OperationStatus status) => status switch

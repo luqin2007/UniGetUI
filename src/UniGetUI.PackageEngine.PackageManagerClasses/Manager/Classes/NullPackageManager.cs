@@ -224,5 +224,20 @@ namespace UniGetUI.PackageEngine.Classes.Manager
             int returnCode,
             InstallOptions? options = null
         ) => null;
+
+        public bool FailedOperationChangedPackage(
+            IPackage package,
+            OperationType operation,
+            IReadOnlyList<string> processOutput,
+            int returnCode,
+            InstallOptions? options = null
+        ) => false;
+
+        public string? GetReinstallRefusal(IPackage package, InstallOptions options) => null;
+
+        public bool UpdateWasRefusedByPublisher(IReadOnlyList<string> processOutput, int returnCode) =>
+            false;
+
+        public IReadOnlyList<PythonInterpreterChoice> ListPythonInterpreters() => [];
     }
 }

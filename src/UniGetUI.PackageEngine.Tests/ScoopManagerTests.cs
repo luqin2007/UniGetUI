@@ -2,9 +2,12 @@
 using System.Diagnostics;
 using UniGetUI.Core.Data;
 using UniGetUI.Core.SettingsEngine;
+using UniGetUI.PackageEngine.Classes.Manager.ManagerHelpers;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.ScoopManager;
+using UniGetUI.PackageEngine.PackageLoader;
+using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageEngine.Structs;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Assertions;
@@ -105,6 +108,80 @@ public sealed class ScoopManagerTests : IDisposable
                 Assert.Equal(PackageScope.Global, package.OverridenOptions.Scope);
             }
         );
+    }
+
+    [Fact]
+    public void AScoopConfigIsMissingOnlyWhenItDoesNotExist()
+    {
+        Assert.Null(Scoop.ReadFileIfExists(Path.Combine(_testRoot, "config.json")));
+        Assert.Null(Scoop.ReadFileIfExists(Path.Combine(_testRoot, "missing", "config.json")));
+        // A path that exists but cannot be read as a file is an error, not a missing configuration.
+        string unreadable = Directory.CreateDirectory(Path.Combine(_testRoot, "unreadable.json")).FullName;
+        Assert.ThrowsAny<UnauthorizedAccessException>(() => Scoop.ReadFileIfExists(unreadable));
+    }
+
+    [Fact]
+    public void ScoopRootsFollowScoopsOwnPrecedence()
+    {
+        Dictionary<string, string> env = new()
+        {
+            ["USERPROFILE"] = @"C:\Users\someone",
+            // Scoop takes its default global root from the special folder, not this variable.
+            ["ProgramData"] = @"X:\Elsewhere",
+        };
+        string? Folder(Environment.SpecialFolder folder) => folder switch
+        {
+            Environment.SpecialFolder.UserProfile => @"C:\Users\someone",
+            Environment.SpecialFolder.CommonApplicationData => @"C:\ProgramData",
+            _ => null,
+        };
+        Dictionary<string, string> files = [];
+        Scoop.ScoopRoots Resolve(string? script = @"D:\tools\scoop\shims\scoop.ps1") =>
+            Scoop.ResolveRoots(script, env.GetValueOrDefault, files.GetValueOrDefault, Folder);
+
+        Assert.Equal(new Scoop.ScoopRoots(@"D:\tools\scoop", @"C:\ProgramData\scoop"), Resolve());
+        Assert.Equal(@"C:\Users\someone\scoop", Resolve(script: null).User);
+        // A manager path may name Scoop's own script rather than its shim.
+        Assert.Equal(@"D:\tools\scoop", Resolve(@"D:\tools\scoop\apps\scoop\current\bin\scoop.ps1").User);
+        // Scoop installed at a drive root.
+        Assert.Equal(@"E:\apps\git", Scoop.AppLocation("git", PackageScope.User, Resolve(@"E:\shims\scoop.ps1")));
+        // Scoop on a share may have a portable configuration that is not read here.
+        Assert.Equal(new Scoop.ScoopRoots(null, null), Resolve(@"\\server\scoop\shims\scoop.ps1"));
+
+        files[@"C:\Users\someone\.config\scoop\config.json"] =
+            """{"root_path":"E:\\scoop","global_path":"F:\\global-scoop"}""";
+        Assert.Equal(new Scoop.ScoopRoots(@"E:\scoop", @"F:\global-scoop"), Resolve());
+
+        // PowerShell, which reads Scoop's configuration, ignores the case of property names.
+        files[@"C:\Users\someone\.config\scoop\config.json"] =
+            """{"ROOT_PATH":"E:\\scoop","Global_Path":"F:\\global-scoop"}""";
+        Assert.Equal(new Scoop.ScoopRoots(@"E:\scoop", @"F:\global-scoop"), Resolve());
+
+        // A configuration that exists but cannot be read names unknown roots, not the defaults.
+        Assert.Equal(
+            new Scoop.ScoopRoots(null, null),
+            Scoop.ResolveRoots(@"D:\tools\scoop\shims\scoop.ps1", env.GetValueOrDefault,
+                path => path.EndsWith(@"scoop\config.json") ? throw new IOException("locked") : null, Folder));
+
+        // A portable configuration in the root Scoop is installed in comes first.
+        files[@"D:\tools\scoop\config.json"] = """{"global_path":"P:\\portable-global"}""";
+        Assert.Equal(new Scoop.ScoopRoots(@"D:\tools\scoop", @"P:\portable-global"), Resolve());
+        files.Remove(@"D:\tools\scoop\config.json");
+
+        env["SCOOP"] = @"G:\scoop\";
+        env["SCOOP_GLOBAL"] = @"H:\scoop";
+        Assert.Equal(new Scoop.ScoopRoots(@"G:\scoop", @"H:\scoop"), Resolve());
+        Assert.Equal(@"G:\scoop\apps\git", Scoop.AppLocation("git", PackageScope.User, Resolve()));
+        Assert.Equal(@"H:\scoop\apps\git", Scoop.AppLocation("git", PackageScope.Global, Resolve()));
+        Assert.Equal(@"E:\apps\git", Scoop.AppLocation("git", PackageScope.User,
+            Scoop.ResolveRoots(null, name => name == "SCOOP" ? @"E:\" : null, _ => null, _ => null)));
+
+        files[@"C:\Users\someone\.config\scoop\config.json"] = "{ not json";
+        Assert.Equal(new Scoop.ScoopRoots(@"G:\scoop", @"H:\scoop"), Resolve());
+        env.Remove("SCOOP");
+        env.Remove("SCOOP_GLOBAL");
+        Assert.Equal(new Scoop.ScoopRoots(null, null), Resolve());
+        Assert.Null(Scoop.AppLocation("git", PackageScope.User, Resolve()));
     }
 
     [Fact]
@@ -415,6 +492,148 @@ public sealed class ScoopManagerTests : IDisposable
     public void PinnedUpdatesRequireScoopWithForcedPinUpgrade(string versionOutput, bool expected)
     {
         Assert.Equal(expected, Scoop.UpdatesPinnedInstalls(versionOutput));
+    }
+
+    [Theory]
+    [InlineData("0.1.0", "0.1.1", 1)]
+    [InlineData("0.1.1", "0.2.0", 1)]
+    [InlineData("0.2.0", "1.0.0", 1)]
+    [InlineData("0.4.0", "0.5.0-alpha.1", 1)]
+    [InlineData("0.5.0-alpha.1", "0.5.0-alpha.2", 1)]
+    [InlineData("0.5.0-alpha.2", "0.5.0-alpha.10", 1)]
+    [InlineData("0.5.0-alpha.10", "0.5.0-beta", 1)]
+    [InlineData("0.5.0-beta", "0.5.0-alpha.10", -1)]
+    [InlineData("0.5.0-beta", "0.5.0-beta.0", 1)]
+    [InlineData("0.5.0-rc.1", "0.5.0-z", 1)]
+    [InlineData("0.5.0-rc.1", "0.5.0-howdy", -1)]
+    [InlineData("0.5.0-howdy", "0.5.0-rc.1", 1)]
+    [InlineData("0.0.0.0", "0.0.0.1", 1)]
+    [InlineData("0.0.1.2", "0.0.2.0", 1)]
+    [InlineData("0.1.1.2", "0.2.0.0", 1)]
+    [InlineData("0.2.0.0", "1.0.0.0", 1)]
+    [InlineData("1", "1.1", 1)]
+    [InlineData("1", "1.0", 1)]
+    [InlineData("1.1.0.0", "1.1", -1)]
+    [InlineData("1.4", "1.3.0", -1)]
+    [InlineData("1.4", "1.3.255.255", -1)]
+    [InlineData("1.4", "1.4.4", 1)]
+    [InlineData("1.1.1_8", "1.1.1", -1)]
+    [InlineData("1.1.1_8", "1.1.1_9", 1)]
+    [InlineData("1.1.1_10", "1.1.1_9", -1)]
+    [InlineData("1.1.1b", "1.1.1a", -1)]
+    [InlineData("1.1.1a", "1.1.1b", 1)]
+    [InlineData("1.1a2", "1.1a3", 1)]
+    [InlineData("1.1.1a10", "1.1.1b1", 1)]
+    [InlineData("1.8.9", "1.8.5-1", -1)]
+    [InlineData("7.0.4-9", "7.0.4-10", 1)]
+    [InlineData("7.0.4-9", "7.0.4-8", -1)]
+    [InlineData("2019-01-01", "2019-01-02", 1)]
+    [InlineData("2019-01-02", "2019-01-01", -1)]
+    [InlineData("2018-01-01", "2019-01-01", 1)]
+    [InlineData("1", "1+hotfix.0", 1)]
+    [InlineData("1.0.0", "1.0.0+hotfix.0", 1)]
+    [InlineData("1.0.0+hotfix.0", "1.0.0+hotfix.1", 1)]
+    [InlineData("1.0.0+hotfix.1", "1.0.1", 1)]
+    [InlineData("1.0.0+1.1", "1.0.0+1", -1)]
+    [InlineData("latest", "20150405", -1)]
+    [InlineData("0.5alpha", "0.5", 1)]
+    [InlineData("0.5", "0.5Beta", -1)]
+    [InlineData("0.4", "0.5Beta", 1)]
+    [InlineData("7.0.4-9", "", -1)]
+    [InlineData("12.0", "12.0", 0)]
+    [InlineData("7.0.4-9", "7.0.4-9", 0)]
+    [InlineData("7.7.0-preview.5", "7.7.0-rc.1", 1)]
+    [InlineData("7.7.0-rc.1", "7.7.0", 1)]
+    [InlineData("7.7.0-preview.5", "7.7.0", 1)]
+    [InlineData("1.0.0-beta5", "1.0.0-beta10", 1)]
+    [InlineData("1.0.0-beta.2.1", "1.0.0-rc.1", 1)]
+    [InlineData("7.1.2-34", "7.1.2-35", 1)]
+    [InlineData("7.1.2", "7.1.2-35", 1)]
+    [InlineData("26.09.0", "26.09.0-0", 1)]
+    [InlineData("7.7.0-rc", "7.7.0-rc.0", 1)]
+    [InlineData("7.7.0-RC.1", "7.7.0-rc.1", 0)]
+    public void CompareVersionsAgreesWithScoopCompareVersion(string reference, string difference, int expected)
+    {
+        Assert.Equal(expected, new Scoop().CompareVersions(difference, reference));
+    }
+
+    [Theory]
+    [InlineData("nightly-20190801", "nightly")]
+    [InlineData("nightly-20190801", "nightly-20200801")]
+    [InlineData("2.0.0_rc1", "2.0.0")]
+    [InlineData("4.16.1", "4.16_BETA2")]
+    [InlineData("1.0.007", "1.0.7")]
+    public void CompareVersionsIsUnknownWhereScoopReachesNoVerdict(string reference, string difference)
+    {
+        Assert.Null(new Scoop().CompareVersions(difference, reference));
+    }
+
+    [Fact]
+    public void CompareVersionsOrdersSegmentsBeyondInt64()
+    {
+        Assert.Equal(1, new Scoop().CompareVersions("1.0.100000000000000000000", "1.0.99999999999999999999"));
+    }
+
+    [Fact]
+    public void CompareVersionsIsUnknownForAMissingVersion()
+    {
+        var manager = new Scoop();
+
+        Assert.Null(manager.CompareVersions(null!, "1.0"));
+        Assert.Null(manager.CompareVersions("1.0", null!));
+    }
+
+    [Fact]
+    public void PinnedPreReleaseIsOfferedWhenTheBucketMovesToTheNextLabel()
+    {
+        var manager = CreateManagerWithKnownSources("versions");
+        manager.FindBucketManifest = id => id == "pwsh-beta" ? ("versions", "7.7.0-rc.1") : null;
+
+        var installed = manager.ParseInstalledPackages(
+            [
+                "Name      Version         Source           Updated             Info",
+                "----      -------         ------           -------             ----",
+                "pwsh-beta 7.7.0-preview.5 <auto-generated> 2026-11-16 13:54:06",
+            ]
+        );
+        var updates = manager.ParseAvailableUpdates(EmptyStatusLines, installed, includePinnedInstalls: true);
+
+        var update = Assert.Single(updates);
+        PackageAssert.Matches(update, "Pwsh Beta", "pwsh-beta", "7.7.0-preview.5", "7.7.0-rc.1");
+    }
+
+    [Fact]
+    public async Task UpdateLoaderKeepsAPreReleaseWhoseLabelChanged()
+    {
+        Directory.CreateDirectory(CoreData.UniGetUIInstallationOptionsDirectory);
+        var manager = CreateManagerWithKnownSources("versions");
+        var installed = manager.ParseInstalledPackages(
+            [
+                "Installed apps:",
+                "",
+                "Name      Version         Source   Updated             Info",
+                "----      -------         ------   -------             ----",
+                "pwsh-beta 7.7.0-preview.5 versions 2026-10-27 15:35:44 64bit",
+            ]
+        );
+
+        var update = Assert.Single(
+            manager.ParseAvailableUpdates(
+                [
+                    "Name      Installed Version Latest Version Missing Dependencies Info",
+                    "----      ----------------- -------------- -------------------- ----",
+                    "pwsh-beta 7.7.0-preview.5   7.7.0-rc.1",
+                ],
+                installed
+            )
+        );
+
+        Assert.Equal("7.7.0-rc.1", update.NewVersionString);
+
+        _ = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        Assert.True(await loader.EvaluatePackageAsync(update));
     }
 
     private static readonly string[] PinnedListLines =
@@ -755,6 +974,73 @@ public sealed class ScoopManagerTests : IDisposable
     private static string[] ReadFixtureLines(string relativePath)
     {
         return PackageEngineFixtureFiles.ReadAllText(relativePath).Replace("\r\n", "\n").Split('\n');
+    }
+
+    [Theory]
+    [InlineData(0, "", 0, false)]
+    [InlineData(1, "WARN  There aren't any apps installed.", 0, false)]
+    [InlineData(1, "WARN  There aren't any apps installed.", 2, true)]
+    [InlineData(1, "Invoke-Expression: cannot find path", 0, true)]
+    [InlineData(-196608, "", 0, true)]
+    public void ScoopOnlyAcceptsNoAppsInstalledAsAnEmptyListing(int exitCode, string output, int parsed, bool failed)
+    {
+        Assert.Equal(failed, Scoop.IsInstalledListingFailure(exitCode, [output], parsed));
+    }
+
+    private sealed class ListingScoop : Scoop
+    {
+        public IReadOnlyList<Package> ListInstalled() => GetInstalledPackages_UnSafe();
+    }
+
+    private ManagerStatus ScoopListingStatus(int exitCode, string error, string version)
+    {
+        string script = Path.Combine(_testRoot, $"listing-{Guid.NewGuid():N}.ps1");
+        File.WriteAllLines(script,
+        [
+            "Write-Output 'Name Version Source Updated Info'",
+            "Write-Output '---- ------- ------ ------- ----'",
+            $"Write-Output 'git  {version}     main'",
+            $"[Console]::Error.WriteLine('{error}')",
+            $"exit {exitCode}",
+        ]);
+        return new()
+        {
+            Found = true,
+            ExecutablePath = CoreData.PowerShell5,
+            ExecutableCallArgs = $"-NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+        };
+    }
+
+    [Fact]
+    public void CachedScoopListingReplaysItsFailureAndKeepsPartialRowsForEveryNormalCaller()
+    {
+        var manager = new ListingScoop { Status = ScoopListingStatus(17, "broken bucket", "1.0") };
+        List<Exception> firstFailures = [];
+        using (PackageListingScope.TrackFailures(firstFailures.Add))
+            Assert.Equal("1.0", Assert.Single(manager.ListInstalled()).VersionString);
+        Assert.IsType<InvalidOperationException>(Assert.Single(firstFailures));
+
+        manager.Status = ScoopListingStatus(0, "", "2.0");
+        List<Exception> cachedFailures = [];
+        using (PackageListingScope.TrackFailures(cachedFailures.Add))
+            Assert.Equal("1.0", Assert.Single(manager.ListInstalled()).VersionString);
+        Assert.IsType<InvalidOperationException>(Assert.Single(cachedFailures));
+
+        using var scope = PackageListingScope.EnterListingOnly();
+        Assert.Equal("2.0", Assert.Single(manager.ListInstalled()).VersionString);
+    }
+
+    [Fact]
+    public void EveryListingOnlyScoopCallListsAgainInsteadOfReusingAnEarlierSuccessfulCache()
+    {
+        var manager = new ListingScoop { Status = ScoopListingStatus(0, "", "1.0") };
+        Assert.Equal("1.0", Assert.Single(manager.ListInstalled()).VersionString);
+
+        using var scope = PackageListingScope.EnterListingOnly();
+        manager.Status = ScoopListingStatus(0, "", "2.0");
+        Assert.Equal("2.0", Assert.Single(manager.ListInstalled()).VersionString);
+        manager.Status = ScoopListingStatus(17, "broken bucket", "3.0");
+        Assert.Throws<InvalidOperationException>(manager.ListInstalled);
     }
 }
 #endif

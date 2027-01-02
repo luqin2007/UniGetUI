@@ -81,7 +81,7 @@
         <Style Selector="Button.column-header">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Padding" Value="0,2"/>
+            <Setter Property="Padding" Value="8,2"/>
             <Setter Property="MinHeight" Value="0"/>
             <Setter Property="MinWidth" Value="0"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -91,7 +91,7 @@
         </Style>
     </UserControl.Styles>
 
-    <Grid Name="PageGrid" Margin="8,6,8,8" Grid.IsSharedSizeScope="True">
+    <Grid Name="PageGrid" Margin="8,6,8,-2" Grid.IsSharedSizeScope="True">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -172,7 +172,7 @@
         <Border Grid.Row="4" Classes="git-card">
             <Grid RowDefinitions="Auto,*">
                 <!-- Headers and rows use the same outer gutter and inner padding. -->
-                <Border Classes="git-list-header" IsVisible="{Binding HasRepositories}">
+                <Border Name="RepositoryHeaderBorder" Classes="git-list-header" IsVisible="{Binding HasRepositories}">
                     <Grid Name="RepositoryHeader" ColumnSpacing="12" Margin="12,6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="2*"/>
@@ -180,25 +180,27 @@
                             <ColumnDefinition Width="120" SharedSizeGroup="GitSize"/>
                             <ColumnDefinition Width="Auto" MinWidth="180" SharedSizeGroup="GitActions"/>
                         </Grid.ColumnDefinitions>
-                        <Button Name="RepositoryNameSort" Classes="column-header" HorizontalAlignment="Left"
+                        <Button Name="RepositoryNameSort" Classes="column-header" HorizontalAlignment="Left" Margin="-8,0,0,0"
                                 Command="{Binding SortRepositoriesByNameCommand}"
                                 automation:AutomationProperties.Name="{Binding RepositoryNameHeader}">
                             <StackPanel Orientation="Horizontal" Spacing="4">
                                 <TextBlock Name="RepositoryNameLabel" Text="{t:Translate Name}"/>
-                                <TextBlock Width="16" Text="{Binding RepositoryNameSortIndicator}"/>
+                                <TextBlock Width="16" Text="{Binding RepositoryNameSortIndicator}"
+                                               IsVisible="{Binding RepositoryNameSortIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
                             </StackPanel>
                         </Button>
                         <TextBlock Name="RepositoryStatusHeader" Grid.Column="1" Text="{t:Translate Status}"
                                    FontSize="12" FontWeight="SemiBold" Opacity="0.7" VerticalAlignment="Center"/>
-                        <Button Name="RepositorySizeSort" Grid.Column="2" Classes="column-header" HorizontalAlignment="Stretch"
+                        <Button Name="RepositorySizeSort" Grid.Column="2" Classes="column-header" HorizontalAlignment="Right" Margin="0,0,-8,0"
                                 Command="{Binding SortRepositoriesBySizeCommand}"
                                 ToolTip.Tip="{t:Translate Total size}"
                                 automation:AutomationProperties.Name="{Binding RepositorySizeHeader}">
-                            <Grid ColumnDefinitions="*,16">
+                            <DockPanel>
+                                <Border DockPanel.Dock="Left" Width="16"/>
+                                <TextBlock DockPanel.Dock="Right" Width="16" Text="{Binding RepositorySizeSortIndicator}" TextAlignment="Center"/>
                                 <TextBlock Name="RepositorySizeLabel" Text="{t:Translate Total size}"
                                            TextAlignment="Right" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Grid.Column="1" Text="{Binding RepositorySizeSortIndicator}" TextAlignment="Center"/>
-                            </Grid>
+                            </DockPanel>
                         </Button>
                         <TextBlock Name="RepositoryActionsHeader" Grid.Column="3" Text="{t:Translate Actions}"
                                    FontSize="12" FontWeight="SemiBold" Opacity="0.7" VerticalAlignment="Center"/>
@@ -309,6 +311,7 @@
         <!-- Drag to share the height between the clones and the panel under them -->
         <GridSplitter Grid.Row="5" Name="DetailsSplitter"
                       Classes="winui-horizontal-splitter"
+                      Padding="0"
                       ResizeDirection="Rows"
                       HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                       ToolTip.Tip="{t:Translate Drag to resize}"
@@ -316,7 +319,7 @@
 
         <!-- Worktrees or branches of the selected clone -->
         <Grid Grid.Row="6" RowDefinitions="Auto,*">
-            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Margin="0,0,0,4">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Margin="0,0,0,12">
                 <ListBox SelectionMode="Single,AlwaysSelected"
                          SelectedIndex="{Binding DetailsViewIndex, Mode=TwoWay}"
                          Background="Transparent"
@@ -341,21 +344,27 @@
                     </ListBoxItem>
                 </ListBox>
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" IsEnabled="{Binding HasSelection}">
-                    <Button Command="{Binding RefreshDetailsCommand}" Padding="8,4"
+                    <StackPanel.Styles>
+                        <Style Selector="Button">
+                            <Setter Property="Padding" Value="8,4,8,8"/>
+                            <Setter Property="VerticalAlignment" Value="Stretch"/>
+                        </Style>
+                    </StackPanel.Styles>
+                    <Button Command="{Binding RefreshDetailsCommand}"
                             ToolTip.Tip="{t:Translate Read them again from git}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <controls:SvgIcon Path="avares://UniGetUI/Assets/Symbols/reload.svg" Width="16" Height="16"/>
                             <TextBlock Text="{t:Translate Reload}" FontSize="12" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
-                    <Button Command="{Binding PruneWorktreesCommand}" Padding="8,4" IsVisible="{Binding ShowWorktrees}"
+                    <Button Command="{Binding PruneWorktreesCommand}" IsVisible="{Binding ShowWorktrees}"
                             ToolTip.Tip="{t:Translate Forget the worktrees whose folder was deleted}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <controls:SvgIcon Path="avares://UniGetUI/Assets/Symbols/delete.svg" Width="16" Height="16"/>
                             <TextBlock Text="{t:Translate Prune missing}" FontSize="12" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
-                    <Button Command="{Binding DeleteMergedBranchesCommand}" Padding="8,4"
+                    <Button Command="{Binding DeleteMergedBranchesCommand}"
                             IsVisible="{Binding ShowBranches}" IsEnabled="{Binding HasMergedBranches}"
                             ToolTip.Tip="{t:Translate Delete the branches whose commits are all on the default branch}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -434,7 +443,7 @@
                         </ItemsControl>
                     </ScrollViewer>
                     <Grid IsVisible="{Binding ShowWorktrees}" RowDefinitions="Auto,*">
-                        <Border Classes="git-list-header" IsVisible="{Binding HasSelection}">
+                        <Border Name="WorktreeHeaderBorder" Classes="git-list-header" IsVisible="{Binding HasSelection}">
                             <Grid Name="WorktreeHeader" ColumnSpacing="12" Margin="12,6">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="2*"/>
@@ -442,25 +451,27 @@
                                     <ColumnDefinition Width="120" SharedSizeGroup="GitSize"/>
                                     <ColumnDefinition Width="Auto" MinWidth="180" SharedSizeGroup="GitActions"/>
                                 </Grid.ColumnDefinitions>
-                                <Button Name="WorktreeNameSort" Classes="column-header" HorizontalAlignment="Left"
+                                <Button Name="WorktreeNameSort" Classes="column-header" HorizontalAlignment="Left" Margin="-8,0,0,0"
                                         Command="{Binding SortWorktreesByNameCommand}"
                                         automation:AutomationProperties.Name="{Binding WorktreeNameHeader}">
                                     <StackPanel Orientation="Horizontal" Spacing="4">
                                         <TextBlock Name="WorktreeNameLabel" Text="{t:Translate Name}"/>
-                                        <TextBlock Width="16" Text="{Binding WorktreeNameSortIndicator}"/>
+                                        <TextBlock Width="16" Text="{Binding WorktreeNameSortIndicator}"
+                                                       IsVisible="{Binding WorktreeNameSortIndicator, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
                                     </StackPanel>
                                 </Button>
                                 <TextBlock Name="WorktreeStatusHeader" Grid.Column="1" Text="{t:Translate Status}"
                                            FontSize="12" FontWeight="SemiBold" Opacity="0.7" VerticalAlignment="Center"/>
-                                <Button Name="WorktreeSizeSort" Grid.Column="2" Classes="column-header" HorizontalAlignment="Stretch"
+                                <Button Name="WorktreeSizeSort" Grid.Column="2" Classes="column-header" HorizontalAlignment="Right" Margin="0,0,-8,0"
                                         Command="{Binding SortWorktreesBySizeCommand}"
                                         ToolTip.Tip="{t:Translate Size}"
                                         automation:AutomationProperties.Name="{Binding WorktreeSizeHeader}">
-                                    <Grid ColumnDefinitions="*,16">
+                                    <DockPanel>
+                                        <Border DockPanel.Dock="Left" Width="16"/>
+                                        <TextBlock DockPanel.Dock="Right" Width="16" Text="{Binding WorktreeSizeSortIndicator}" TextAlignment="Center"/>
                                         <TextBlock Name="WorktreeSizeLabel" Text="{t:Translate Size}"
                                                    TextAlignment="Right" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding WorktreeSizeSortIndicator}" TextAlignment="Center"/>
-                                    </Grid>
+                                    </DockPanel>
                                 </Button>
                                 <TextBlock Name="WorktreeActionsHeader" Grid.Column="3" Text="{t:Translate Actions}"
                                            FontSize="12" FontWeight="SemiBold" Opacity="0.7" VerticalAlignment="Center"/>

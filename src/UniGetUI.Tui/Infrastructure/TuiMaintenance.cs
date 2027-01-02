@@ -41,10 +41,12 @@ internal static class TuiMaintenanceScheduler
         if (UpgradablePackagesLoader.Instance is { } loader)
         {
             _updatesWereLoaded |= loader.IsLoaded;
-            loader.FinishedLoading += (_, _) =>
+            loader.FinishedLoading += (_, e) =>
             {
                 _updatesWereLoaded = true;
-                RecordUpdateLoad(DateTime.Now);
+                // A remote rescan only lists; it must not claim a check that would make auto-install due.
+                if (!e.ListingOnly)
+                    RecordUpdateLoad(DateTime.Now);
             };
         }
 
@@ -241,7 +243,7 @@ internal static class TuiMaintenanceScheduler
     private static async Task ReloadUpdatesAsync()
     {
         var loader = UpgradablePackagesLoader.Instance;
-        if (loader.IsLoading) await loader.WaitForCurrentLoadAsync();
+        if (loader.IsLoading && !loader.LoadIsListingOnly) await loader.WaitForCurrentLoadAsync();
         else await loader.ReloadPackages();
         if (loader.LastLoadReportedFailures)
             throw new InvalidOperationException("The update check reported failures, see the log for details");
@@ -304,9 +306,9 @@ internal static class TuiUpdatesPolicy
             if (TuiMaintenanceScheduler.IsAutoInstallDue())
             {
                 TuiMaintenanceScheduler.MarkAutoInstallHandled();
-                bool markedOnly = MaintenanceScheduleStore.GetInstallTargets() is ScheduleInstallTargets.MarkedPackagesOnly;
+                var installTargets = MaintenanceScheduleStore.GetInstallTargets();
                 var targets = await PackageOperation.WithoutUpdatesLeftOutOfBulkAsync(
-                    upgradable.Where(p => !markedOnly || AutoUpdatesDatabase.IsAutoUpdated(p)));
+                    upgradable.Where(p => AutoUpdatesDatabase.IsInstalledUnattended(p, installTargets)));
                 if (targets.Count > 0)
                 {
                     await TuiPackageActions.UpdateAsync(targets, bulk: true);
@@ -318,8 +320,13 @@ internal static class TuiUpdatesPolicy
             }
             else if (firstLoad && TuiStartup.Current?.UpdateAppsOnStart == true)
             {
-                await TuiPackageActions.UpdateAllAsync();
-                ShowUpgrading(await PackageOperation.WithoutUpdatesLeftOutOfBulkAsync(upgradable));
+                var unattended = upgradable
+                    .Where(p => AutoUpdatesDatabase.IsInstalledUnattended(p, ScheduleInstallTargets.AllPackages))
+                    .ToList();
+                await TuiPackageActions.UpdateAsync(unattended, bulk: true);
+                ShowUpgrading(await PackageOperation.WithoutUpdatesLeftOutOfBulkAsync(unattended));
+                var heldBack = upgradable.Where(p => !unattended.Contains(p, ReferenceEqualityComparer.Instance)).ToList();
+                if (heldBack.Count > 0) ShowAvailable(heldBack);
             }
             else
             {

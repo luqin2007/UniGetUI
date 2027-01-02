@@ -76,13 +76,42 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
 
         p.Start();
 
-        Packages.AddRange(ParseAvailableUpdates(Manager, ReadOutputLines(p, logger)));
-
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
+        List<string> outputLines = [.. ReadOutputLines(p, logger)];
+        string error = p.StandardError.ReadToEnd();
+        logger.AddToStdErr(error);
         p.WaitForExit();
         logger.Close(p.ExitCode);
+        ThrowIfListingFailed(p.ExitCode, error, outputLines);
+
+        Packages.AddRange(ParseAvailableUpdates(Manager, outputLines));
 
         return Packages;
+    }
+
+    // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: nothing is installed, which is not a failure.
+    // Source failures only warn on `list` and `upgrade`, so they keep exit code 0.
+    internal static bool IsListingFailure(int exitCode) =>
+        exitCode != 0 && (uint)exitCode != 0x8A150014;
+
+    private void ThrowIfListingFailed(int exitCode, string error, IEnumerable<string> outputLines)
+    {
+        string? sourceFailure = outputLines
+            .Concat(error.Split('\n'))
+            .FirstOrDefault(line =>
+            {
+                string message = line.TrimStart();
+                return message.StartsWith("Failed when searching source", StringComparison.OrdinalIgnoreCase)
+                    || message.StartsWith("Failed when opening source", StringComparison.OrdinalIgnoreCase)
+                    || message.StartsWith("Failed in attempting to update the source", StringComparison.OrdinalIgnoreCase);
+            });
+        if (IsListingFailure(exitCode) || sourceFailure is not null)
+        {
+            var failure = new InvalidOperationException(
+                $"{Manager.Name} exited with code 0x{exitCode:X8} while listing packages: {sourceFailure?.Trim() ?? error.Trim()}"
+            );
+            Logger.Warn(failure.Message);
+            PackageListingScope.ReportIncomplete(failure);
+        }
     }
 
     private static IEnumerable<string> ReadOutputLines(Process p, IProcessTaskLogger logger)
@@ -160,17 +189,17 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
                     InstalledVersionIsUnverified = versionUnknown,
                 };
                 // Skip one-shot suppression for unknown versions so the restored mark isn't cleared.
-                if (
-                    versionUnknown
-                    || !WinGetPkgOperationHelper.ConsumeAlreadyUpgradedSuppression(package)
-                )
+                bool suppressed = versionUnknown
+                    ? WinGetPkgOperationHelper.IsStuckUpgradeLoop(package)
+                    : WinGetPkgOperationHelper.ConsumeAlreadyUpgradedSuppression(package);
+                if (!suppressed)
                 {
                     packages.Add(package);
                 }
                 else
                 {
                     Logger.Warn(
-                        $"WinGet package {package.Id} not being shown as an updated as this version has already been marked as installed"
+                        $"WinGet package {package.Id} not being shown as an update to {package.NewVersionString}, since it is suppressed"
                     );
                 }
             }
@@ -215,11 +244,14 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
 
         p.Start();
 
-        Packages.AddRange(ParseInstalledPackages(Manager, ReadOutputLines(p, logger)));
-
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
+        List<string> outputLines = [.. ReadOutputLines(p, logger)];
+        string error = p.StandardError.ReadToEnd();
+        logger.AddToStdErr(error);
         p.WaitForExit();
         logger.Close(p.ExitCode);
+        ThrowIfListingFailed(p.ExitCode, error, outputLines);
+
+        Packages.AddRange(ParseInstalledPackages(Manager, outputLines));
 
         return Packages;
     }
@@ -254,16 +286,23 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
 
                     bool versionUnknown = WinGetPkgOperationHelper.IsUnknownVersion(version);
                     version = WinGetPkgOperationHelper.ResolveReportedInstalledVersion(id, version);
+                    // The table names the local entry only for rows no catalog claimed.
+                    InstalledEntry? installedEntry = sourceName.Length == 0 && !id.EndsWith('…')
+                        ? WinGetInstalledEntry.FromLocalId(id)
+                        : null;
                     packages.Add(
                         new Package(name, id, version, source, manager)
                         {
                             InstalledVersionIsUnverified = versionUnknown,
+                            InstalledEntry = installedEntry,
+                            InstallLocation = WinGetInstalledEntry.ReadInstallLocation(installedEntry),
                         }
                     );
                 }
                 catch (Exception e)
                 {
                     Logger.Error(e);
+                    PackageListingScope.ReportIncomplete(e);
                 }
             }
         }
@@ -283,7 +322,30 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
         return SearchPackages(query, null, MAX_SEARCH_RESULTS);
     }
 
-    private List<IManagerSource> GetSourcesForBrowse()
+    private IReadOnlyList<IManagerSource> GetSourcesForBrowse()
+    {
+        var (exitCode, exported) = ExportSources();
+        return ChooseBrowseSources(exitCode, exported, Manager.SourcesHelper.GetSources);
+    }
+
+    internal static IReadOnlyList<IManagerSource> ChooseBrowseSources(
+        int exportExitCode,
+        IReadOnlyList<IManagerSource> exported,
+        Func<IReadOnlyList<IManagerSource>> knownSources
+    )
+    {
+        if (exportExitCode == 0 && exported.Count > 0)
+        {
+            return exported;
+        }
+
+        Logger.Warn(
+            $"winget source export returned {exported.Count} sources with exit code 0x{exportExitCode:X8}; searching the sources UniGetUI already knows instead."
+        );
+        return knownSources();
+    }
+
+    private (int ExitCode, List<IManagerSource> Sources) ExportSources()
     {
         using var _cliLock = WinGet.AcquireCliLock();
         List<IManagerSource> sources = [];
@@ -321,7 +383,7 @@ internal sealed partial class WinGetCliHelper : IWinGetManagerHelper
         logger.AddToStdErr(p.StandardError.ReadToEnd());
         p.WaitForExit();
         logger.Close(p.ExitCode);
-        return sources;
+        return (p.ExitCode, sources);
     }
 
     internal static IEnumerable<string> ParseExportedSourceNames(IEnumerable<string> outputLines)

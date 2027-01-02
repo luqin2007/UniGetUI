@@ -7,20 +7,24 @@ using UniGetUI.PackageEngine.Managers.DotNetManager;
 using UniGetUI.PackageEngine.Managers.NpmManager;
 using UniGetUI.PackageEngine.Managers.PipManager;
 using UniGetUI.PackageEngine.Managers.PowerShell7Manager;
+using UniGetUI.PackageEngine.Managers.UvManager;
 using UniGetUI.PackageEngine.Managers.VcpkgManager;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.ChocolateyManager;
+using UniGetUI.PackageEngine.Managers.MicrosoftStoreManager;
 using UniGetUI.PackageEngine.Managers.PowerShellManager;
 using UniGetUI.PackageEngine.Managers.ScoopManager;
 using UniGetUI.PackageEngine.Managers.WingetManager;
 using UniGetUI.PackageEngine.Managers.WinInstallerManager;
 #else
 using UniGetUI.PackageEngine.Managers.AptManager;
+using UniGetUI.PackageEngine.Managers.AurManager;
 using UniGetUI.PackageEngine.Managers.DnfManager;
 using UniGetUI.PackageEngine.Managers.HomebrewManager;
 using UniGetUI.PackageEngine.Managers.MacPkgManager;
+using UniGetUI.PackageEngine.Managers.MacPortsManager;
 using UniGetUI.PackageEngine.Managers.PacmanManager;
 using UniGetUI.PackageEngine.Managers.SnapManager;
 using UniGetUI.PackageEngine.Managers.FlatpakManager;
@@ -36,6 +40,7 @@ namespace UniGetUI.PackageEngine
         private const int ManagerLoadTimeout = 60; // 60 seconds timeout for Package Manager initialization (in seconds)
 #if WINDOWS
         public static readonly WinGet? WinGet = Create(() => new WinGet());
+        public static readonly MicrosoftStore? MicrosoftStore = Create(() => new MicrosoftStore());
         public static readonly Scoop? Scoop = Create(() => new Scoop());
         public static readonly Chocolatey? Chocolatey = Create(() => new Chocolatey());
         public static readonly WinInstaller? WinInstaller = Create(() => new WinInstaller());
@@ -43,6 +48,7 @@ namespace UniGetUI.PackageEngine
         public static readonly Npm? Npm = Create(() => new Npm());
         public static readonly Bun? Bun = Create(() => new Bun());
         public static readonly Pip? Pip = Create(() => new Pip());
+        public static readonly Uv? Uv = Create(() => new Uv());
         public static readonly DotNet? DotNet = Create(() => new DotNet());
         public static readonly PowerShell7? PowerShell7 = Create(() => new PowerShell7());
 #if WINDOWS
@@ -54,8 +60,10 @@ namespace UniGetUI.PackageEngine
         public static readonly Apt? Apt = Create(() => new Apt());
         public static readonly Dnf? Dnf = Create(() => new Dnf());
         public static readonly Pacman? Pacman = Create(() => new Pacman());
+        public static readonly Aur? Aur = Create(() => new Aur());
         public static readonly Homebrew? Homebrew = Create(() => new Homebrew());
         public static readonly MacPkg? MacPkg = Create(() => new MacPkg());
+        public static readonly MacPorts? MacPorts = Create(() => new MacPorts());
         public static readonly Snap? Snap = Create(() => new Snap());
         public static readonly Flatpak? Flatpak = Create(() => new Flatpak());
 #endif
@@ -86,16 +94,45 @@ namespace UniGetUI.PackageEngine
             }
         }
 
+#if !WINDOWS
+        private static void ReloadInstalledPackagesWhenAurFinishesLate(Dictionary<IPackageManager, Task> initializeTasks)
+        {
+            if (Aur is null || !initializeTasks.TryGetValue(Aur, out Task? aurInitialization) || aurInitialization.IsCompleted)
+                return;
+
+            _ = aurInitialization.ContinueWith(
+                _ =>
+                {
+                    if (Aur.IsReady())
+                        _ = InstalledPackagesLoader.Instance.ReloadPackages();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default
+            );
+        }
+#endif
+
         private static IPackageManager[] CreateManagers()
         {
-            List<IPackageManager?> candidates = [Npm, Bun, Pip, Cargo, Vcpkg, DotNet, PowerShell7];
+            List<IPackageManager?> candidates = [Npm, Bun, Pip, Uv, Cargo, Vcpkg, DotNet, PowerShell7];
 #if WINDOWS
-            candidates.InsertRange(0, [WinGet, WinInstaller, Scoop, Chocolatey]);
+            candidates.InsertRange(0, [WinGet, MicrosoftStore, WinInstaller, Scoop, Chocolatey]);
             candidates.Add(PowerShell);
+            if (WinGet is not null && MicrosoftStore is not null)
+            {
+                // WinGet comes first: the Microsoft Store manager leaves out the apps and updates
+                // WinGet already lists.
+                MicrosoftStore.WinGetInstalledRows = wait => WinGet.IsReady() ? WinGet.PeekInstalledRows(wait) : null;
+                MicrosoftStore.WinGetUpdateRows = wait => WinGet.IsReady() ? WinGet.PeekUpdateRows(wait) : null;
+            }
 #else
             candidates.Insert(0, Homebrew);
             if (OperatingSystem.IsMacOS())
+            {
                 candidates.Insert(1, MacPkg);
+                candidates.Insert(2, MacPorts);
+            }
             if (OperatingSystem.IsLinux())
             {
                 var families = ReadLinuxDistroFamilies();
@@ -106,7 +143,12 @@ namespace UniGetUI.PackageEngine
                 if (unknown || families.Contains("fedora") || families.Contains("rhel") || families.Contains("centos"))
                     candidates.Add(Dnf);
                 if (unknown || families.Contains("arch"))
+                {
                     candidates.Add(Pacman);
+                    candidates.Add(Aur);
+                    if (Pacman is not null && Aur is not null)
+                        Pacman.ForeignPackagesListedElsewhere = Aur.IsReady;
+                }
                 if (unknown || families.Contains("ubuntu") || families.Contains("debian") || families.Contains("fedora") || families.Contains("arch"))
                 {
                     candidates.Add(Snap);
@@ -137,22 +179,30 @@ namespace UniGetUI.PackageEngine
         /// <summary>Raised once, from a background thread, when <see cref="AreManagersLoaded"/> becomes true.</summary>
         public static event EventHandler? ManagersLoaded;
 
+        private static readonly TaskCompletionSource _managersLoadedCompletion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public static Task WhenManagersLoaded => _managersLoadedCompletion.Task;
+
         public static void LoadManagers()
         {
             try
             {
-                List<Task> initializeTasks = [];
+                Dictionary<IPackageManager, Task> initializeTasks = [];
 
                 foreach (IPackageManager manager in Managers)
                 {
-                    initializeTasks.Add(Task.Run(manager.Initialize));
+                    initializeTasks[manager] = Task.Run(manager.Initialize);
                 }
 
-                Task ManagersMegaTask = Task.WhenAll(initializeTasks);
+                Task ManagersMegaTask = Task.WhenAll(initializeTasks.Values);
 
                 if (!ManagersMegaTask.Wait(TimeSpan.FromSeconds(ManagerLoadTimeout)))
                 {
                     Logger.Warn("Timeout: Not all package managers have finished initializing.");
+#if !WINDOWS
+                    ReloadInstalledPackagesWhenAurFinishesLate(initializeTasks);
+#endif
                 }
 
                 _ = InstalledPackagesLoader.Instance.ReloadPackages();
@@ -170,6 +220,7 @@ namespace UniGetUI.PackageEngine
             finally
             {
                 _managersLoaded = true;
+                _managersLoadedCompletion.TrySetResult();
                 ManagersLoaded?.Invoke(null, EventArgs.Empty);
             }
         }
@@ -216,10 +267,7 @@ namespace UniGetUI.PackageEngine
                         Logger.Debug(
                             $"Adding native package with id={native.Id} to bundle as an INVALID package..."
                         );
-                        package = new InvalidImportedPackage(
-                            native.AsSerializable_Incompatible(),
-                            NullSource.Instance
-                        );
+                        package = new InvalidImportedPackage(native);
                     }
                     else
                     {

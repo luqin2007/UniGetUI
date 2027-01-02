@@ -12,6 +12,8 @@ public abstract partial class AbstractOperation
     /// </summary>
     public static event EventHandler<EventArgs>? QueueDrained;
 
+    public static event EventHandler<EventArgs>? BecameIdle;
+
     public static class RetryMode
     {
         public const string NoRetry = "";
@@ -20,6 +22,7 @@ public abstract partial class AbstractOperation
         public const string Retry_Interactive = "RetryInteractive";
         public const string Retry_SkipIntegrity = "RetryNoHashCheck";
         public const string Retry_CloseRunningApp = "RetryCloseRunningApp";
+        public const string Retry_CloseLockingApps = "RetryCloseLockingApps";
     }
 
     public class OperationMetadata
@@ -89,17 +92,27 @@ public abstract partial class AbstractOperation
         ProgressIndicator,
         Information,
         Error,
+        StandardError,
     }
+
+    public static bool IsErrorLine(LineType type, bool operationFailed) =>
+        type is LineType.Error || (type is LineType.StandardError && operationFailed);
+
+    public static bool IsErrorLine(string storedType, bool operationFailed) =>
+        storedType == nameof(LineType.Error)
+        || (storedType == nameof(LineType.StandardError) && operationFailed);
 
     public struct InnerOperation
     {
         public readonly AbstractOperation Operation;
         public readonly bool MustSucceed;
+        public readonly bool SkipOnceSucceeded;
 
-        public InnerOperation(AbstractOperation op, bool mustSucceed)
+        public InnerOperation(AbstractOperation op, bool mustSucceed, bool skipOnceSucceeded = false)
         {
             Operation = op;
             MustSucceed = mustSucceed;
+            SkipOnceSucceeded = skipOnceSucceeded;
             op.IsInnerOperation = true;
         }
     }

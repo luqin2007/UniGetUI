@@ -16,6 +16,14 @@ public class Pacman : PackageManager
 {
     public override bool ExpectsInstalledPackages => true;
 
+    public Func<bool> ForeignPackagesListedElsewhere { get; set; } = () => false;
+
+    public override int? CompareVersions(string versionA, string versionB) =>
+        AlpmVersion.Compare(versionA, versionB);
+
+    internal static string InstalledListingArguments(bool foreignPackagesListedElsewhere) =>
+        foreignPackagesListedElsewhere ? "-Qn" : "-Q";
+
     public Pacman()
     {
         Dependencies = [];
@@ -23,7 +31,9 @@ public class Pacman : PackageManager
         Capabilities = new ManagerCapabilities
         {
             CanReinstallOnUpdate = true,
+            UpdateUpgradesOtherPackages = true,
             CanRunAsAdmin = true,
+            CanListDependencies = true,
             CanSkipIntegrityChecks = false,
             SupportsCustomSources = false,
             SupportsProxy = ProxySupport.No,
@@ -43,7 +53,7 @@ public class Pacman : PackageManager
             ColorIconId = "pacman",
             ExecutableFriendlyName = "pacman",
             InstallVerb = "-S",
-            UpdateVerb = "-S",
+            UpdateVerb = "-Syu",
             UninstallVerb = "-Rs",
             DefaultSource = new ManagerSource(this, "arch", new Uri("https://archlinux.org/packages/")),
             KnownSources = [new ManagerSource(this, "arch", new Uri("https://archlinux.org/packages/"))],
@@ -100,6 +110,8 @@ public class Pacman : PackageManager
     }
 
     // ── Index refresh ──────────────────────────────────────────────────────
+
+    protected override bool IndexRefreshUpdatesOnlyCatalogues => true;
 
     public override void RefreshPackageIndexes()
     {
@@ -184,13 +196,14 @@ public class Pacman : PackageManager
             StartInfo = new ProcessStartInfo
             {
                 FileName = Status.ExecutablePath,
-                Arguments = "-Q",
+                Arguments = InstalledListingArguments(ForeignPackagesListedElsewhere()),
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             },
         };
+        UseNeutralLocale(p.StartInfo);
         IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.ListInstalledPackages, p);
         p.Start();
 
@@ -210,9 +223,12 @@ public class Pacman : PackageManager
                 this));
         }
 
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
+        string error = p.StandardError.ReadToEnd();
+        logger.AddToStdErr(error);
         p.WaitForExit();
-        logger.Close(p.ExitCode);
+        int exitCode = ListingExitCode(p.ExitCode, packages.Count, error);
+        logger.Close(exitCode);
+        ThrowIfListingFailed(exitCode, error);
         return packages;
     }
 
@@ -232,6 +248,7 @@ public class Pacman : PackageManager
                 CreateNoWindow = true,
             },
         };
+        UseNeutralLocale(p.StartInfo);
         IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.ListUpdates, p);
         p.Start();
 
@@ -252,10 +269,42 @@ public class Pacman : PackageManager
                 this));
         }
 
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
+        string error = p.StandardError.ReadToEnd();
+        logger.AddToStdErr(error);
         p.WaitForExit();
         // pacman -Qu exits 1 when there are no upgradable packages — not an error
-        logger.Close(p.ExitCode == 1 && packages.Count == 0 ? 0 : p.ExitCode);
+        int exitCode = ListingExitCode(p.ExitCode, packages.Count, error);
+        logger.Close(exitCode);
+        ThrowIfListingFailed(exitCode, error);
         return packages;
+    }
+
+    // pacman -Q exits 1 when nothing matches; with no results and only warnings on stderr that
+    // is an empty listing, anything else is a failure.
+    internal static int ListingExitCode(int exitCode, int resultCount, string stderr)
+    {
+        bool onlyWarnings = stderr
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .All(line => line.StartsWith("warning:", StringComparison.OrdinalIgnoreCase));
+        return exitCode == 1 && resultCount == 0 && onlyWarnings ? 0 : exitCode;
+    }
+
+    private void ThrowIfListingFailed(int exitCode, string error)
+    {
+        if (exitCode != 0)
+        {
+            var failure = new InvalidOperationException(
+                $"{Name} exited with code {exitCode} while listing packages: {error.Trim()}"
+            );
+            UniGetUI.Core.Logging.Logger.Warn(failure.Message);
+            PackageListingScope.ReportIncomplete(failure);
+        }
+    }
+
+    private static void UseNeutralLocale(ProcessStartInfo startInfo)
+    {
+        startInfo.Environment["LANG"] = "C";
+        startInfo.Environment["LC_ALL"] = "C";
+        startInfo.Environment.Remove("LANGUAGE");
     }
 }

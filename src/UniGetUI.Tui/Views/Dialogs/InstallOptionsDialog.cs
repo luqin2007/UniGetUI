@@ -194,7 +194,7 @@ internal sealed class InstallOptionsDialog : FormDialog
             if (!_bundleMode)
             {
                 Form.AddCheck(CoreTools.Translate("Automatically update this package"), () => _autoUpdate, v => _autoUpdate = v);
-                Form.AddLiveNote(AutoUpdateHint);
+                Form.AddLiveNote(() => AutoUpdateHint(_package));
                 Form.AddCheck(CoreTools.Translate("Ignore future updates for this package"), () => _ignoreUpdates, v => _ignoreUpdates = v);
             }
 
@@ -290,11 +290,13 @@ internal sealed class InstallOptionsDialog : FormDialog
         }
     }
 
-    private static string AutoUpdateHint()
+    private static string AutoUpdateHint(IPackage? package)
     {
         var schedule = MaintenanceScheduleStore.Get(MaintenanceTaskKind.InstallUpdates);
         if (!schedule.Enabled)
             return CoreTools.Translate("Turn on \"Install available updates\" in the scheduled maintenance settings for this to take effect.");
+        if (schedule.InstallTargets is ScheduleInstallTargets.AllPackages && package is not null && AutoUpdatesDatabase.InstalledProgramIsUnconfirmed(package))
+            return CoreTools.Translate("The installed version of this package could not be read, so the scheduled task updates it only when it is marked here.");
         if (schedule.InstallTargets is ScheduleInstallTargets.AllPackages)
             return CoreTools.Translate("Every upgradable package is already installed automatically, so this changes nothing until the scheduled task is limited to marked packages.");
         return CoreTools.Translate("This package will be updated when the scheduled maintenance task runs.");
@@ -314,8 +316,7 @@ internal sealed class InstallOptionsDialog : FormDialog
             var snapshot = _o.Copy();
             snapshot.OverridesNextLevelOpts = !_followGlobal;
             var applied = await InstallOptionsFactory.LoadApplicableAsync(_package, overridePackageOptions: snapshot);
-            var args = await Task.Run(() => _manager.OperationHelper.GetStandaloneParameters(_package, applied, _profile));
-            _preview = _manager.Properties.ExecutableFriendlyName + " " + string.Join(' ', args);
+            _preview = await Task.Run(() => StandaloneCommand.Build(_package, applied, _profile));
         }
         catch (Exception ex)
         {
@@ -371,11 +372,17 @@ internal sealed class InstallOptionsDialog : FormDialog
         to.SkipMinorUpdatesLevel = from.SkipMinorUpdatesLevel;
         to.SkipMajorUpdates = from.SkipMajorUpdates;
         to.OverridesNextLevelOpts = from.OverridesNextLevelOpts;
+        to.BundleScopeIsExplicit = false;
         to.PreRelease = from.PreRelease;
         to.Version = from.Version;
         to.Architecture = from.Architecture;
         to.InstallationScope = from.InstallationScope;
         to.CustomInstallLocation = from.CustomInstallLocation;
+        // Not shown by this dialog, but saving must not drop a choice made in the desktop one.
+        to.Uv_PythonRequest = from.Uv_PythonRequest;
+        to.Uv_ManagedPython = from.Uv_ManagedPython;
+        to.Uv_NoPythonDownloads = from.Uv_NoPythonDownloads;
+        to.Uv_PythonOptionsChosen = from.Uv_PythonOptionsChosen;
         to.CustomParameters_Install = from.CustomParameters_Install.ToList();
         to.CustomParameters_Update = from.CustomParameters_Update.ToList();
         to.CustomParameters_Uninstall = from.CustomParameters_Uninstall.ToList();

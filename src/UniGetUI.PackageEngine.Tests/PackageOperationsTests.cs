@@ -546,6 +546,46 @@ public sealed class PackageOperationsTests
     }
 
     [Fact]
+    public async Task PackageOperationsStartWithTheManagersProcessEnvironment()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        IReadOnlyList<string> output = [];
+        var manager = new PackageManagerBuilder()
+            .WithName($"EnvironmentManager{Guid.NewGuid():N}")
+            .ConfigureManager(manager =>
+            {
+                manager.ExecutablePath = Path.Join(Environment.SystemDirectory, "cmd.exe");
+                manager.ExecutableArguments = "/c";
+                manager.ProcessEnvironment = environment =>
+                    environment["UNIGETUI_OPERATION_ENVIRONMENT_TEST"] = "prepared-by-manager";
+            })
+            .ConfigureOperation(helper =>
+            {
+                helper.ParametersFactory = (_, _, _) => ["echo", "%UNIGETUI_OPERATION_ENVIRONMENT_TEST%"];
+                helper.ResultFactory = (_, _, lines, _) =>
+                {
+                    output = lines.ToList();
+                    return OperationVeredict.Success;
+                };
+            })
+            .Build();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .Build();
+        InitializeLoaders();
+        using var operation = new InstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Succeeded, operation.Status);
+        Assert.Contains(output, line => line.Contains("prepared-by-manager"));
+    }
+
+    [Fact]
     public void ReinstallUninstallKeepsDataAndTheUpdateListing()
     {
         var manager = CreateManager();
@@ -646,7 +686,8 @@ public sealed class PackageOperationsTests
 
     private static TestPackageManager CreateRecordingProcessManager(
         List<string> executed,
-        Func<OperationType, bool> succeeds
+        Func<OperationType, bool> succeeds,
+        Func<IPackage, InstallOptions, string?>? reinstallRefusal = null
     ) =>
         new PackageManagerBuilder()
             .WithName($"RecordingManager{Guid.NewGuid():N}")
@@ -671,6 +712,8 @@ public sealed class PackageOperationsTests
                         );
                     return succeeds(operation) ? OperationVeredict.Success : OperationVeredict.Failure;
                 };
+                if (reinstallRefusal is not null)
+                    helper.ReinstallRefusalFactory = reinstallRefusal;
             })
             .Build();
 
@@ -701,6 +744,48 @@ public sealed class PackageOperationsTests
         Assert.Equal(OperationStatus.Succeeded, operation.Status);
         Assert.Equal(["Uninstall|RAN-Uninstall-Contoso.Tool-", "Install|RAN-Install-Contoso.Tool-3.0.0"], executed);
         Assert.False(UpgradablePackagesLoader.Instance.Contains(package));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnUpdateThatUpgradesOtherPackagesRefreshesTheirRows(bool upgradesOthers)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var manager = CreateRecordingProcessManager(executed, _ => true);
+        manager.Capabilities = manager.Capabilities with { UpdateUpgradesOtherPackages = upgradesOthers };
+        Package Row(string id, string version, string? newVersion = null)
+        {
+            var builder = new PackageBuilder().WithManager(manager).WithId(id).WithVersion(version);
+            return (newVersion is null ? builder : builder.WithNewVersion(newVersion)).Build();
+        }
+        manager.SetInstalledPackages(() => [Row("Contoso.Tool", "3.0.0"), Row("Contoso.Other", "2.0.0"), Row("Contoso.Held", "1.0.0")]);
+
+        var target = Row("Contoso.Tool", "1.0.0", "3.0.0");
+        var otherUpdate = Row("Contoso.Other", "1.0.0", "2.0.0");
+        var heldUpdate = Row("Contoso.Held", "1.0.0", "2.0.0");
+        var otherInstalled = Row("Contoso.Other", "1.0.0");
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(target);
+        await UpgradablePackagesLoader.Instance.AddForeign(otherUpdate);
+        await UpgradablePackagesLoader.Instance.AddForeign(heldUpdate);
+        await InstalledPackagesLoader.Instance.AddForeign(otherInstalled);
+        using var operation = new UpdatePackageOperation(target, new InstallOptions(), IgnoreParallelInstalls: true);
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+        await operation.SuccessHandled.WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Succeeded, operation.Status);
+        Assert.False(UpgradablePackagesLoader.Instance.Contains(target));
+        Assert.True(UpgradablePackagesLoader.Instance.Contains(heldUpdate));
+        Assert.Equal(!upgradesOthers, UpgradablePackagesLoader.Instance.Contains(otherUpdate));
+        Assert.Equal(
+            upgradesOthers ? "2.0.0" : "1.0.0",
+            Assert.Single(InstalledPackagesLoader.Instance.Packages, p => p.Id == "Contoso.Other").VersionString
+        );
     }
 
     [Theory]
@@ -944,6 +1029,559 @@ public sealed class PackageOperationsTests
     }
 
     [Fact]
+    public async Task AReinstallWhoseInstallFailsSaysThePackageIsNoLongerInstalled()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Install
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(package);
+        using var operation = new UpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true },
+            IgnoreParallelInstalls: true
+        );
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Failed, operation.Status);
+        Assert.Equal(["Uninstall|RAN-Uninstall-Contoso.Tool-", "Install|RAN-Install-Contoso.Tool-3.0.0"], executed);
+        Assert.Equal(
+            "Contoso Tool was uninstalled so that version 3.0.0 could be installed, but the installation failed, so Contoso Tool is no longer installed. Retry, or install it again.",
+            operation.Metadata.FailureMessage
+        );
+    }
+
+    [Fact]
+    public async Task AReinstallWhoseFailedInstallStillInstalledThePackageDoesNotSayItIsGone()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Install
+        );
+        var helper = manager.TestOperationHelper;
+        helper.FailureExplanationFactory = (_, operation, _, _) =>
+            operation is OperationType.Install ? "Installed, but its install scripts were blocked." : null;
+        helper.FailureChangedPackageFactory = (_, operation, _, _) => operation is OperationType.Install;
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(package);
+        using var operation = new UpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true },
+            IgnoreParallelInstalls: true
+        );
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+        await WaitForConditionAsync(() => !UpgradablePackagesLoader.Instance.Contains(package));
+
+        Assert.Equal(OperationStatus.Failed, operation.Status);
+        Assert.Equal("Installed, but its install scripts were blocked.", operation.Metadata.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReinstallWhoseNewVersionCannotBeInstalledUninstallsNothing(bool requiredByTheUpdate)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var asked = new List<string>();
+        var manager = CreateRecordingProcessManager(
+            executed,
+            _ => true,
+            (package, options) =>
+            {
+                lock (asked)
+                    asked.Add($"{package.Id}-{options.Version}");
+                return "REFUSED";
+            }
+        );
+        var builder = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Visual Studio Code")
+            .WithId("XP9KHM4BK9FZ7Q")
+            .WithVersion("1.145.0")
+            .WithNewVersion("1.146.0");
+        if (requiredByTheUpdate)
+            builder.RequiringReinstallToUpdate();
+        var package = builder.Build();
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(package);
+        await InstalledPackagesLoader.Instance.AddForeign(
+            new PackageBuilder().WithManager(manager).WithId("XP9KHM4BK9FZ7Q").WithVersion("1.145.0").Build()
+        );
+        using var operation = new UpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = !requiredByTheUpdate },
+            IgnoreParallelInstalls: true
+        );
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Failed, operation.Status);
+        Assert.Empty(executed);
+        Assert.Equal(["XP9KHM4BK9FZ7Q-1.146.0"], asked);
+        Assert.Equal("REFUSED", operation.Metadata.FailureMessage);
+        Assert.True(UpgradablePackagesLoader.Instance.Contains(package));
+        Assert.True(InstalledPackagesLoader.Instance.Contains(package));
+    }
+
+    [Fact]
+    public async Task AnUninstallThenInstallWhoseInstallCannotBeResolvedRunsNeither()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var asked = new List<string>();
+        var manager = CreateRecordingProcessManager(
+            executed,
+            _ => true,
+            (package, options) =>
+            {
+                lock (asked)
+                    asked.Add($"{package.Id}-{options.Version}");
+                return "REFUSED";
+            }
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("XPDBVSS44R0L9H")
+            .WithVersion("7.41.1")
+            .WithNewVersion("7.43.2")
+            .Build();
+        InitializeLoaders();
+        await InstalledPackagesLoader.Instance.AddForeign(
+            new PackageBuilder().WithManager(manager).WithId("XPDBVSS44R0L9H").WithVersion("7.41.1").Build()
+        );
+        var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+        using var install = new InstallPackageOperation(
+            package,
+            new InstallOptions { Version = "7.43.2" },
+            IgnoreParallelInstalls: true,
+            req: uninstall
+        );
+
+        await install.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Failed, install.Status);
+        Assert.Empty(executed);
+        Assert.Equal(["XPDBVSS44R0L9H-7.43.2"], asked);
+        Assert.Equal("REFUSED", install.Metadata.FailureMessage);
+        Assert.True(InstalledPackagesLoader.Instance.Contains(package));
+    }
+
+    [Fact]
+    public async Task AnUninstallThenInstallIsCheckedEvenWhenTheInstalledListMissesThePackage()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        int asked = 0;
+        var manager = CreateRecordingProcessManager(
+            executed,
+            _ => true,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref asked);
+                return "REFUSED";
+            }
+        );
+        var package = new PackageBuilder().WithManager(manager).WithId("XPDP2QW12DFSFK").WithVersion("174.0.13368").Build();
+        InitializeLoaders();
+        await InstalledPackagesLoader.Instance.AddForeign(
+            new PackageBuilder().WithManager(manager).WithId("Unrelated.App").WithVersion("1.0").Build()
+        );
+        var isLoaded = typeof(AbstractPackageLoader).GetProperty(nameof(AbstractPackageLoader.IsLoaded))!;
+        isLoaded.SetValue(InstalledPackagesLoader.Instance, true);
+        try
+        {
+            var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+            using var install = new InstallPackageOperation(
+                package,
+                new InstallOptions(),
+                IgnoreParallelInstalls: true,
+                req: uninstall
+            );
+
+            await install.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+            Assert.Equal(OperationStatus.Failed, install.Status);
+            Assert.Empty(executed);
+            Assert.Equal(1, asked);
+        }
+        finally
+        {
+            isLoaded.SetValue(InstalledPackagesLoader.Instance, false);
+        }
+    }
+
+    [Fact]
+    public async Task ARetriedUninstallThenInstallIsCheckedAgainBeforeItsFailedUninstallRunsAgain()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        string? refusal = null;
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Uninstall,
+            (_, _) => refusal
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .Build();
+        InitializeLoaders();
+        var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+        using var install = new InstallPackageOperation(
+            package,
+            new InstallOptions(),
+            IgnoreParallelInstalls: true,
+            req: uninstall
+        );
+
+        await install.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(OperationStatus.Failed, install.Status);
+
+        refusal = "REFUSED";
+        install.Retry(AbstractOperation.RetryMode.Retry);
+        await WaitForConditionAsync(() => install.Status is OperationStatus.Failed && install.Metadata.FailureMessage == "REFUSED");
+
+        Assert.Equal(["Uninstall|RAN-Uninstall-Contoso.Tool-"], executed);
+    }
+
+    [Fact]
+    public async Task ARetriedUninstallThenInstallDoesNotUninstallAgainOnceTheUninstallSucceeded()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        bool installSucceeds = false;
+        string? refusal = null;
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Install || installSucceeds,
+            (_, _) => refusal
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .Build();
+        InitializeLoaders();
+        var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+        using var install = new InstallPackageOperation(
+            package,
+            new InstallOptions(),
+            IgnoreParallelInstalls: true,
+            req: uninstall
+        );
+
+        await install.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(OperationStatus.Failed, install.Status);
+        Assert.Equal(
+            "Contoso Tool was uninstalled so that it could be installed again, but the installation failed, so Contoso Tool is no longer installed. Retry, or install it again.",
+            install.Metadata.FailureMessage
+        );
+
+        refusal = "REFUSED";
+        installSucceeds = true;
+        install.Retry(AbstractOperation.RetryMode.Retry);
+        await WaitForConditionAsync(() => install.Status is OperationStatus.Succeeded);
+
+        Assert.Equal(
+            [
+                "Uninstall|RAN-Uninstall-Contoso.Tool-",
+                "Install|RAN-Install-Contoso.Tool-",
+                "Install|RAN-Install-Contoso.Tool-",
+            ],
+            executed
+        );
+    }
+
+    [Fact]
+    public async Task AFailedUpdateThroughUninstallThenInstallSaysThePackageIsNoLongerInstalled()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var manager = CreateRecordingProcessManager(executed, operation => operation is not OperationType.Install);
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Notion")
+            .WithId("Notion.Notion")
+            .WithVersion("7.41.1")
+            .WithNewVersion("7.43.2")
+            .Build();
+        InitializeLoaders();
+        var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+        using var install = new InstallPackageOperation(
+            package,
+            new InstallOptions(),
+            IgnoreParallelInstalls: true,
+            req: uninstall
+        );
+
+        await install.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Failed, install.Status);
+        Assert.Equal(
+            "Notion was uninstalled so that version 7.43.2 could be installed, but the installation failed, so Notion is no longer installed. Retry, or install it again.",
+            install.Metadata.FailureMessage
+        );
+    }
+
+    [Fact]
+    public async Task AReinstallCheckThatTakesTooLongUninstallsNothing()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        using var release = new ManualResetEventSlim(false);
+        var manager = CreateRecordingProcessManager(
+            executed,
+            _ => true,
+            (_, _) =>
+            {
+                release.Wait(TimeSpan.FromSeconds(30));
+                return null;
+            }
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Ubisoft Connect")
+            .WithId("Ubisoft.Connect")
+            .WithVersion("174.0.13368")
+            .Build();
+        InitializeLoaders();
+        var previousTimeout = PackageOperation.ReinstallCheckTimeout;
+        PackageOperation.ReinstallCheckTimeout = TimeSpan.FromMilliseconds(200);
+        try
+        {
+            var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+            using var install = new InstallPackageOperation(
+                package,
+                new InstallOptions(),
+                IgnoreParallelInstalls: true,
+                req: uninstall
+            );
+
+            await install.MainThread().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(OperationStatus.Failed, install.Status);
+            Assert.Empty(executed);
+            Assert.Equal(
+                "Ubisoft Connect was not uninstalled: checking that it could be installed again afterwards took longer than 1 seconds. Try again later.",
+                install.Metadata.FailureMessage
+            );
+        }
+        finally
+        {
+            PackageOperation.ReinstallCheckTimeout = previousTimeout;
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task ARetryReusesTheReinstallCheckStillRunningInsteadOfStartingAnother()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        int started = 0;
+        using var release = new ManualResetEventSlim(false);
+        var manager = CreateRecordingProcessManager(
+            [],
+            _ => true,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref started);
+                release.Wait(TimeSpan.FromSeconds(30));
+                return null;
+            }
+        );
+        var package = new PackageBuilder().WithManager(manager).WithId("Ubisoft.Connect").WithVersion("174.0.13368").Build();
+        var options = new InstallOptions { Version = "175.1.0.13416" };
+        try
+        {
+            var first = PackageOperation.GetReinstallCheck(package, options);
+            var second = PackageOperation.GetReinstallCheck(package, new InstallOptions { Version = "175.1.0.13416" });
+            var other = PackageOperation.GetReinstallCheck(package, new InstallOptions { Version = "175.0.0" });
+
+            Assert.Same(first, second);
+            Assert.NotSame(first, other);
+            release.Set();
+            await Task.WhenAll(first, other).WaitAsync(TimeSpan.FromSeconds(30));
+            Task<string?> fresh = first;
+            await WaitForConditionAsync(() => !ReferenceEquals(fresh = PackageOperation.GetReinstallCheck(package, options), first));
+            await fresh.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(3, Volatile.Read(ref started));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task CancelingDuringTheReinstallCheckCancelsWithoutUninstalling()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        using var checking = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var manager = CreateRecordingProcessManager(
+            executed,
+            _ => true,
+            (_, _) =>
+            {
+                checking.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return null;
+            }
+        );
+        var package = new PackageBuilder().WithManager(manager).WithId("Ubisoft.Connect").WithVersion("174.0.13368").Build();
+        InitializeLoaders();
+        try
+        {
+            var uninstall = new UninstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+            using var install = new InstallPackageOperation(
+                package,
+                new InstallOptions(),
+                IgnoreParallelInstalls: true,
+                req: uninstall
+            );
+
+            var run = install.MainThread();
+            Assert.True(checking.Wait(TimeSpan.FromSeconds(30)));
+            install.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(OperationStatus.Canceled, install.Status);
+            Assert.Empty(executed);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task ARetriedReinstallStillInstallsOnceTheUninstallHasRun()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        bool installSucceeds = false;
+        string? refusal = null;
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Install || installSucceeds,
+            (_, _) => refusal
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(package);
+        using var operation = new UpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true },
+            IgnoreParallelInstalls: true
+        );
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(OperationStatus.Failed, operation.Status);
+
+        refusal = "REFUSED";
+        installSucceeds = true;
+        operation.Retry(AbstractOperation.RetryMode.Retry);
+        await WaitForConditionAsync(() => operation.Status is OperationStatus.Succeeded);
+
+        Assert.Equal(
+            [
+                "Uninstall|RAN-Uninstall-Contoso.Tool-",
+                "Install|RAN-Install-Contoso.Tool-3.0.0",
+                "Install|RAN-Install-Contoso.Tool-3.0.0",
+            ],
+            executed
+        );
+    }
+
+    [Fact]
+    public async Task AFailedUpdateThatUninstalledNothingKeepsTheGenericFailureMessage()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var executed = new List<string>();
+        var manager = CreateRecordingProcessManager(
+            executed,
+            operation => operation is not OperationType.Uninstall
+        );
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        InitializeLoaders();
+        await UpgradablePackagesLoader.Instance.AddForeign(package);
+        using var operation = new UpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true },
+            IgnoreParallelInstalls: true
+        );
+
+        await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(OperationStatus.Failed, operation.Status);
+        Assert.Equal(["Uninstall|RAN-Uninstall-Contoso.Tool-"], executed);
+        Assert.Equal("Contoso Tool could not be updated", operation.Metadata.FailureMessage);
+    }
+
+    [Fact]
     public async Task ReinstallDoesNotCarryTheUninstallRetryStateIntoTheInstall()
     {
         if (!OperatingSystem.IsWindows())
@@ -1150,6 +1788,66 @@ public sealed class PackageOperationsTests
 
         Assert.True(operation.FailedBecauseApplicationRunning);
         Assert.Equal("Contoso Tool is currently running", operation.Metadata.FailureMessage);
+    }
+
+    [Fact]
+    public void AFailedReinstallUninstallBecauseWindowsInstallerWasBusyExplainsTheUpdateFailure()
+    {
+        var manager = CreateManager();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        using var operation = new InspectableUpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true }
+        );
+        var uninstall = Assert.IsType<UninstallPackageOperation>(
+            Assert.Single(operation.AttemptPreOperationsForTests()).Operation
+        );
+        typeof(PackageOperation)
+            .GetProperty(
+                nameof(PackageOperation.FailedBecauseWindowsInstallerBusy),
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic
+            )!
+            .SetValue(uninstall, true);
+        uninstall.Metadata.FailureMessage = "Another installation was still in progress";
+        string defaultMessage = operation.Metadata.FailureMessage;
+
+        operation.AdoptReinstallStepFailure();
+
+        Assert.True(operation.FailedBecauseWindowsInstallerBusy);
+        Assert.False(operation.FailedBecauseApplicationRunning);
+        Assert.NotEqual(defaultMessage, operation.Metadata.FailureMessage);
+        Assert.Equal("Another installation was still in progress", operation.Metadata.FailureMessage);
+    }
+
+    [Fact]
+    public void AnUnexplainedReinstallUninstallFailureKeepsTheUpdateMessage()
+    {
+        var manager = CreateManager();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.0.0")
+            .WithNewVersion("3.0.0")
+            .Build();
+        using var operation = new InspectableUpdatePackageOperation(
+            package,
+            new InstallOptions { UninstallBeforeUpdate = true }
+        );
+        var uninstall = Assert.IsType<UninstallPackageOperation>(
+            Assert.Single(operation.AttemptPreOperationsForTests()).Operation
+        );
+        uninstall.Metadata.FailureMessage = "Something else went wrong";
+        string defaultMessage = operation.Metadata.FailureMessage;
+
+        operation.AdoptReinstallStepFailure();
+
+        Assert.False(operation.FailedBecauseWindowsInstallerBusy);
+        Assert.Equal(defaultMessage, operation.Metadata.FailureMessage);
     }
 
     [Fact]
@@ -1713,6 +2411,61 @@ public sealed class PackageOperationsTests
         Assert.Equal(PackageScope.Machine, badges.Scope);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task QueuedBadgeShowsElevationOnlyFromHelpersThatApplyItWhenQueued(bool appliesWhenQueued)
+    {
+        int calls = 0;
+        var manager = new PackageManagerBuilder()
+            .ConfigureOperation(helper =>
+            {
+                helper.AppliesWhenQueued = appliesWhenQueued;
+                helper.ElevationRequirementsAction = (package, _, _) =>
+                {
+                    calls++;
+                    package.OverridenOptions.RunAsAdministrator = true;
+                };
+            })
+            .Build();
+        var package = new PackageBuilder().WithManager(manager).Build();
+        InitializeLoaders();
+        using var operation = new SimulatedInstallPackageOperation(
+            package,
+            new InstallOptions(),
+            OperationVeredict.Success
+        );
+        AbstractOperation.BadgeCollection? queuedBadges = null;
+        operation.BadgesChanged += (_, updatedBadges) => queuedBadges ??= updatedBadges;
+
+        await operation.MainThread();
+
+        Assert.NotNull(queuedBadges);
+        Assert.Equal(appliesWhenQueued, queuedBadges!.AsAdministrator);
+        Assert.Equal(appliesWhenQueued ? 1 : 0, calls);
+    }
+
+    [Fact]
+    public void AnOperationElevatedByThePackageOverrideReportsThatItRanElevated()
+    {
+        var manager = new PackageManagerBuilder()
+            .ConfigureManager(manager => manager.ExecutablePath = "C:\\tools\\pkgmgr.exe")
+            .ConfigureOperation(helper =>
+                helper.ParametersFactory = (package, _, operation) =>
+                {
+                    package.OverridenOptions.RunAsAdministrator = true;
+                    return [operation.ToString().ToLowerInvariant(), package.Id];
+                })
+            .Build();
+        var package = new PackageBuilder().WithManager(manager).Build();
+        using var operation = new InspectableInstallPackageOperation(package, new InstallOptions());
+
+        operation.PrepareProcessStartInfoForTests();
+
+        Assert.False(operation.Options.RunAsAdministrator);
+        Assert.True(operation.WillRunElevated);
+    }
+
     private static TestPackageManager CreateSlowProcessManager(bool serializesOperations)
     {
         return new PackageManagerBuilder()
@@ -1868,10 +2621,29 @@ public sealed class PackageOperationsTests
     public async Task AnOperationWaitingOnTheManagerGateSeesVariablesPersistedWhileItWaited()
     {
         string name = "UNIGETUI_GATE_ENVIRONMENT_TEST_" + Guid.NewGuid().ToString("N");
+        string directory = Path.Join(Path.GetTempPath(), name);
+        string release = Path.Join(directory, "release");
+        string script = Path.Join(directory, "first.cmd");
         Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.User);
         Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.Process);
         try
         {
+            // The first operation holds the gate until the test releases it, so the second one
+            // waits on the gate however late a loaded thread pool lets it start.
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(
+                script,
+                $"""
+                @echo off
+                for /l %%i in (1,1,120) do (
+                    if exist "{release}" goto release
+                    ping -n 2 127.0.0.1 >nul
+                )
+                exit /b 1
+                :release
+                setx {name} fromfirst
+                """
+            );
             var manager = new PackageManagerBuilder()
                 .WithName($"GateManager{Guid.NewGuid():N}")
                 .ConfigureCapabilities(capabilities =>
@@ -1888,7 +2660,7 @@ public sealed class PackageOperationsTests
                 {
                     helper.ParametersFactory = (package, _, _) =>
                         package.Id == "first"
-                            ? ["ping", "-n", "3", "127.0.0.1", ">nul", "&", "setx", name, "fromfirst"]
+                            ? [script]
                             : ["echo", $"value=%{name}%"];
                     helper.ResultFactory = (_, _, _, _) => OperationVeredict.Success;
                 })
@@ -1910,7 +2682,9 @@ public sealed class PackageOperationsTests
             Task firstRun = first.MainThread();
             await WaitForConditionAsync(() => HasLine(first, "Start Time"));
             Task secondRun = second.MainThread();
-            await Task.WhenAll(firstRun, secondRun).WaitAsync(TimeSpan.FromSeconds(30));
+            await WaitForConditionAsync(secondWaited);
+            File.WriteAllText(release, "");
+            await Task.WhenAll(firstRun, secondRun).WaitAsync(TimeSpan.FromSeconds(60));
 
             Assert.True(secondWaited());
             Assert.Equal(OperationStatus.Succeeded, second.Status);
@@ -1921,6 +2695,8 @@ public sealed class PackageOperationsTests
             Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.User);
             Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.Process);
             PersistedEnvironment.TEST_ResetBaseline();
+            try { Directory.Delete(directory, recursive: true); }
+            catch (IOException) { }
         }
     }
 
@@ -2265,6 +3041,164 @@ public sealed class PackageOperationsTests
         );
     }
 
+    private static async Task<IReadOnlyList<IPackage>> InstallAndListEquivalents(
+        string? requestedScope,
+        string?[] listedScopes,
+        string? installOptionScope = null
+    )
+    {
+        TestPackageManager? manager = null;
+        manager = new PackageManagerBuilder()
+            .WithInstalledPackages(_ => listedScopes
+                .Select(scope => new PackageBuilder()
+                    .WithManager(manager!)
+                    .WithId("dotnetsay")
+                    .WithVersion("2.1.4")
+                    .WithOptions(new OverridenInstallationOptions(scope))
+                    .Build())
+                .ToArray())
+            .Build();
+        var searchResult = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("dotnetsay")
+            .WithVersion("3.0.3")
+            .WithOptions(new OverridenInstallationOptions(requestedScope))
+            .Build();
+        InitializeLoaders();
+        using var operation = new SimulatedInstallPackageOperation(
+            searchResult,
+            new InstallOptions { Version = "2.1.4", InstallationScope = installOptionScope ?? "" },
+            OperationVeredict.Success
+        );
+
+        await operation.MainThread();
+        await WaitForAsync(() => InstalledPackagesLoader.Instance.GetEquivalentPackages(searchResult).Count > 0);
+        return InstalledPackagesLoader.Instance.GetEquivalentPackages(searchResult);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotDoesNotAdoptACopyFromADifferentCanonicalSource()
+    {
+        TestPackageManager? manager = null;
+        ManagerSource? listedFrom = null;
+        manager = new PackageManagerBuilder()
+            .ConfigureCapabilities(capabilities =>
+            {
+                capabilities.SupportsCustomSources = false;
+                capabilities.InstalledPackagesKeepTheirSource = true;
+                return capabilities;
+            })
+            .WithInstalledPackages(_ => [new PackageBuilder()
+                .WithManager(manager!)
+                .WithId("dotnetsay")
+                .WithVersion("2.1.4")
+                .WithSource(listedFrom!)
+                .Build()])
+            .Build();
+        listedFrom = new ManagerSource(manager, "registry:a", new Uri("https://a.example.test/"));
+        var requestedFrom = new ManagerSource(manager, "registry\\b", new Uri("https://b.example.test/"));
+        Assert.Equal(listedFrom.AsString_DisplayName, requestedFrom.AsString_DisplayName);
+        Assert.True(manager.Capabilities.InstalledPackagesKeepTheirSource);
+        var searchResult = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("dotnetsay")
+            .WithVersion("3.0.3")
+            .WithSource(requestedFrom)
+            .Build();
+        InitializeLoaders();
+        using var operation = new SimulatedInstallPackageOperation(
+            searchResult,
+            new InstallOptions { Version = "2.1.4" },
+            OperationVeredict.Success
+        );
+
+        await operation.MainThread();
+        await WaitForAsync(() => InstalledPackagesLoader.Instance.Count() > 0);
+
+        Assert.Equal("registry\\b", Assert.Single(InstalledPackagesLoader.Instance.Packages).Source.Name);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotChoosesTheTargetedScopeNotAnotherCopy()
+    {
+        var installed = await InstallAndListEquivalents(
+            PackageScope.Machine, [PackageScope.User, PackageScope.Machine]);
+
+        Assert.Equal(PackageScope.Machine, Assert.Single(installed).ReportedScope);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotUsesTheScopeRequestedInTheInstallOptions()
+    {
+        var installed = await InstallAndListEquivalents(
+            null, [PackageScope.User, PackageScope.Machine], installOptionScope: PackageScope.Machine);
+
+        Assert.Equal(PackageScope.Machine, Assert.Single(installed).ReportedScope);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotDoesNotAdoptACopyFromADifferentScope()
+    {
+        var installed = await InstallAndListEquivalents(PackageScope.Machine, [PackageScope.User]);
+
+        var entry = Assert.Single(installed);
+        Assert.Equal(PackageScope.Machine, entry.ReportedScope);
+        Assert.Equal("2.1.4", entry.VersionString);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotWithUnknownTargetScopeDoesNotGuessBetweenScopes()
+    {
+        var installed = await InstallAndListEquivalents(null, [PackageScope.User, PackageScope.Machine]);
+
+        Assert.Null(Assert.Single(installed).ReportedScope);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotWithUnknownTargetScopeKeepsTheUniqueCopy()
+    {
+        var installed = await InstallAndListEquivalents(null, [PackageScope.User]);
+
+        Assert.Equal(PackageScope.User, Assert.Single(installed).ReportedScope);
+    }
+
+    [Fact]
+    public async Task InstallSnapshotKeepsTheListedRowWhenTheManagerScopeLabelIsAPlaceholder()
+    {
+        TestPackageManager? manager = null;
+        manager = new PackageManagerBuilder()
+            .ConfigureCapabilities(capabilities =>
+            {
+                capabilities.ReportsReliableInstalledScope = false;
+                return capabilities;
+            })
+            .WithInstalledPackages(_ => [new PackageBuilder()
+                .WithManager(manager!)
+                .WithId("dotnetsay")
+                .WithVersion("2.1.4")
+                .WithOptions(new OverridenInstallationOptions(PackageScope.Machine))
+                .Build()])
+            .Build();
+        var searchResult = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("dotnetsay")
+            .WithVersion("3.0.3")
+            .WithOptions(new OverridenInstallationOptions(PackageScope.User))
+            .Build();
+        InitializeLoaders();
+        using var operation = new SimulatedInstallPackageOperation(
+            searchResult,
+            new InstallOptions { Version = "2.1.4" },
+            OperationVeredict.Success
+        );
+
+        await operation.MainThread();
+        await WaitForAsync(() => InstalledPackagesLoader.Instance.GetEquivalentPackages(searchResult).Count > 0);
+
+        // The listed row is what the manager reported, not a synthetic row carrying the requested scope
+        Assert.Equal(PackageScope.Machine, Assert.Single(InstalledPackagesLoader.Instance.GetEquivalentPackages(searchResult)).ReportedScope);
+    }
+
     [Fact]
     public async Task UpdateOperationSuccessfulRunPrefersAuthoritativeInstalledVersion()
     {
@@ -2502,6 +3436,32 @@ public sealed class PackageOperationsTests
 
         Assert.True(AbstractOperation.TryHoldNewOperations());
         AbstractOperation.HoldNewOperations = false;
+    }
+
+    [Fact]
+    public void EndingTheLastAdmittedWorkReportsTheEngineIdle()
+    {
+        int raised = 0;
+        EventHandler<EventArgs> handler = (_, _) => raised++;
+        AbstractOperation.BecameIdle += handler;
+        try
+        {
+            Assert.True(AbstractOperation.TryBeginWork());
+            Assert.True(AbstractOperation.TryBeginWork());
+            Assert.False(AbstractOperation.IsIdle());
+
+            AbstractOperation.EndWork();
+            Assert.Equal(0, raised);
+            Assert.False(AbstractOperation.IsIdle());
+
+            AbstractOperation.EndWork();
+            Assert.Equal(1, raised);
+            Assert.True(AbstractOperation.IsIdle());
+        }
+        finally
+        {
+            AbstractOperation.BecameIdle -= handler;
+        }
     }
 
     [Fact]
@@ -3421,6 +4381,41 @@ public sealed class PackageOperationsTests
     }
 
     [Fact]
+    public async Task AManagerThatElevatesItselfIsRefusedWhenElevationIsProhibited()
+    {
+        bool originalProhibitElevation = Settings.Get(Settings.K.ProhibitElevation);
+        Settings.Set(Settings.K.ProhibitElevation, true);
+        try
+        {
+            bool launched = false;
+            var manager = new PackageManagerBuilder()
+                .WithName($"SelfElevatingManager{Guid.NewGuid():N}")
+                .ConfigureCapabilities(capabilities => capabilities with { ElevatesItself = true })
+                .ConfigureOperation(helper => helper.ParametersFactory = (_, _, _) =>
+                {
+                    launched = true;
+                    return ["install"];
+                })
+                .Build();
+            var package = new PackageBuilder().WithManager(manager).WithId("Contoso.Tool").Build();
+            InitializeLoaders();
+            using var operation = new InstallPackageOperation(package, new InstallOptions(), IgnoreParallelInstalls: true);
+
+            await operation.MainThread().WaitAsync(TimeSpan.FromSeconds(60));
+
+            Assert.Equal(OperationStatus.Failed, operation.Status);
+            Assert.False(launched);
+            Assert.Contains(
+                operation.GetOutput(),
+                line => line.Item1.Contains("elevation is prohibited", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Settings.Set(Settings.K.ProhibitElevation, originalProhibitElevation);
+        }
+    }
+
+    [Fact]
     public async Task ProhibitElevationSettingForcesStandardBrokerElevation()
     {
         bool originalProhibitElevation = Settings.Get(Settings.K.ProhibitElevation);
@@ -3497,7 +4492,7 @@ public sealed class PackageOperationsTests
 
         Assert.Equal(OperationVeredict.Success, result.Veredict);
         Assert.Contains(("hello from broker", LineType.Information), result.Output);
-        Assert.Contains(("an error line", LineType.Error), result.Output);
+        Assert.Contains(("an error line", LineType.StandardError), result.Output);
         Assert.Contains(("partial", LineType.Information), result.Output);
         Assert.Contains(("done", LineType.Information), result.Output);
         // The superseded "42%" progress text was never promoted to a regular line.
@@ -3618,7 +4613,7 @@ public sealed class PackageOperationsTests
         Assert.Contains("/v1/package-operations/cancel", transport.RequestedPaths);
         Assert.Contains(("streamed-line", LineType.Information), result.Output);
         // Output that arrived while the cancellation was being confirmed is preserved.
-        Assert.Contains(("shutting down", LineType.Error), result.Output);
+        Assert.Contains(("shutting down", LineType.StandardError), result.Output);
     }
 
     private static IReadOnlyList<AbstractOperation.InnerOperation> GetInnerOperations(

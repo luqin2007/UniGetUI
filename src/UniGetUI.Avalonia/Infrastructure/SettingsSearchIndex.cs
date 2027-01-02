@@ -33,7 +33,8 @@ public static class SettingsSearchIndex
         Type PageType,
         string? Anchor,
         bool WindowsOnly = false,
-        bool MacOnly = false);
+        bool MacOnly = false,
+        bool LinuxOnly = false);
 
     // Order matters only as a tie-break for equally-ranked matches.
     private static readonly Entry[] Entries =
@@ -56,11 +57,12 @@ public static class SettingsSearchIndex
         new("Application theme:", ["appearance", "theme", "dark", "light", "mica"], typeof(Interface_P), "ThemeSelector"),
         new("UniGetUI startup page:", ["startup page", "default page", "home page", "landing page"], typeof(Interface_P), "StartupPageSelector"),
         new("Navigation menu:", ["sidebar", "nav menu", "navigation", "layout", "docked", "overlay"], typeof(Interface_P), "NavMenuModeSelector"),
-        new("Navigation menu order", ["sidebar", "nav menu", "navigation", "order", "reorder", "drag", "tabs", "pages", "shortcuts"], typeof(Interface_P), "NavigationOrderCard"),
+        new("Navigation menu order", ["sidebar", "nav menu", "navigation", "order", "reorder", "drag", "tabs", "pages", "shortcuts", "more", "pin"], typeof(Interface_P), "NavigationOrderCard"),
         new("Automatically switch to software rendering when Windows has no hardware GPU", ["rendering", "gpu", "software rendering"], typeof(Interface_P), "InterfaceRenderingCard"),
         new("Keep UniGetUI running in the background when its window is closed", ["system tray", "background", "minimize to tray", "close", "quit"], typeof(Interface_P), "DisableSystemTrayCard"),
         new("Show the UniGetUI icon in the system tray", ["system tray", "tray icon", "hide icon", "notification area"], typeof(Interface_P), "SystemTrayIconCard"),
         new("Manage UniGetUI autostart behaviour", ["autostart", "run at login", "startup"], typeof(Interface_P), "EditAutostartSettings"),
+        new("Show UniGetUI in the applications menu", ["applications menu", "app menu", "desktop entry", "launcher", "shortcut"], typeof(Interface_P), "LinuxDesktopEntryCard", LinuxOnly: true),
         new("Show package icons on package lists", ["package icons"], typeof(Interface_P), "InterfacePackageListsCard"),
         new("Show illustrations on package lists", ["illustrations", "package illustrations"], typeof(Interface_P), "PackageIllustrationsCard"),
         new("Clear the icon cache", ["icon cache", "clear cache", "cache size"], typeof(Interface_P), "ResetIconCache"),
@@ -86,6 +88,7 @@ public static class SettingsSearchIndex
         new("Do not automatically install updates when the battery saver is on", ["battery saver"], typeof(Scheduler), "AUPBatterySaverCard"),
         new("Quit UniGetUI once automatic updates have finished", ["quit", "close", "exit after updates"], typeof(Scheduler), "QuitAfterAutomaticUpdatesCard"),
         new("Quit UniGetUI when automatic updates find nothing to install", ["quit", "close", "exit", "no updates"], typeof(Scheduler), "QuitWhenNothingToInstallCard"),
+        new("Quit even when the UniGetUI window is open", ["quit", "close", "exit", "window open"], typeof(Scheduler), "QuitEvenWhenWindowIsOpenCard"),
         new("Minimum age for updates", ["minimum age", "update security"], typeof(Updates), "MinimumUpdateAgeSelector"),
         new("Custom minimum age (days)", ["custom age"], typeof(Updates), "MinimumUpdateAgeCustomInput"),
         new("Warn me when the installer URL host changes between the installed version and the new version (WinGet only)", ["installer host", "url host"], typeof(Updates), "InstallerHostWarningCard"),
@@ -151,9 +154,10 @@ public static class SettingsSearchIndex
         new("Check for new commits automatically", ["git check interval", "fetch"], typeof(GitRepositoriesSettings), "GitCheckIntervalCard"),
         new("Update clones after checking", ["git auto update", "fast-forward", "pull"], typeof(GitRepositoriesSettings), "GitAutoUpdateCard"),
         new("Agent Skills", ["skills", "plugins", "coding agents", "extensions"], typeof(AgentSkillsSettingsControl), null),
-        new("Search skills.sh", ["skills.sh", "skills discovery", "registry"], typeof(AgentSkillsSettingsControl), "SkillsShDiscoveryToggle"),
-        new("Installation targets", ["skills", "agents", "codex", "claude", "copilot"], typeof(AgentSkillsSettingsControl), "TargetModeSelector"),
-        new("Notion integration", ["skills", "notion", "sign in"], typeof(AgentSkillsSettingsControl), "NotionExpander"),
+        new("Search skills.sh", ["skills.sh", "skills discovery", "registry"], typeof(AgentSkillsSettingsControl), "SkillsShDiscoveryCard"),
+        new("Installation targets", ["skills", "agents", "codex", "claude", "copilot"], typeof(AgentSkillsSettingsControl), "TargetModeCard"),
+        new("Notion integration", ["skills", "notion", "sign in"], typeof(AgentSkillsSettingsControl), "NotionCard"),
+        new("Enable Drivers", ["drivers", "driver updates", "windows update", "hardware", "optional updates"], typeof(DriversSettings), "DriversCard", WindowsOnly: true),
 #if UNIGETUI_XCODE_EXTENSION
         new("Enable Xcode", ["xcode", "xcodes", "apple", "ios", "macos", "developer tools"], typeof(XcodeSettings), "XcodeCard", MacOnly: true),
         new("Check for new Xcode versions automatically", ["xcode check interval", "xcode updates"], typeof(XcodeSettings), "XcodeCheckIntervalCard", MacOnly: true),
@@ -185,10 +189,10 @@ public static class SettingsSearchIndex
 
     public static IReadOnlyList<SettingsSearchResult> Search(string query, int limit = 8)
     {
-        return Search(query, limit, OperatingSystem.IsWindows(), OperatingSystem.IsMacOS());
+        return Search(query, limit, OperatingSystem.IsWindows(), OperatingSystem.IsMacOS(), OperatingSystem.IsLinux());
     }
 
-    internal static IReadOnlyList<SettingsSearchResult> Search(string query, int limit, bool isWindows, bool isMacOS = false)
+    internal static IReadOnlyList<SettingsSearchResult> Search(string query, int limit, bool isWindows, bool isMacOS = false, bool isLinux = false)
     {
         var queryWords = Tokenize(query);
         if (queryWords.Count == 0) return [];
@@ -199,6 +203,7 @@ public static class SettingsSearchIndex
         {
             if (e.WindowsOnly && !isWindows) continue;
             if (e.MacOnly && !isMacOS) continue;
+            if (e.LinuxOnly && !isLinux) continue;
 
             int score = Rank(queryWords, CoreTools.Translate(e.Title), e.Title, e.Keywords);
             if (score < NoMatch)
@@ -328,6 +333,7 @@ public static class SettingsSearchIndex
         nameof(ExtensionsHomepage) => "Extensions",
         nameof(GitRepositoriesSettings) => "Git Repositories",
         nameof(AgentSkillsSettingsControl) => "Agent Skills",
+        nameof(DriversSettings) => "Drivers",
 #if UNIGETUI_XCODE_EXTENSION
         nameof(XcodeSettings) => "Xcode",
 #endif

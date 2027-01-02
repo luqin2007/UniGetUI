@@ -17,6 +17,7 @@ using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.ManagerClasses.Classes;
 using UniGetUI.PackageEngine.ManagerClasses.Manager;
+using UniGetUI.PackageEngine.Managers.Generic.PyPI;
 using UniGetUI.PackageEngine.PackageClasses;
 
 namespace UniGetUI.PackageEngine.Managers.PipManager
@@ -76,6 +77,8 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 CanRunAsAdmin = true,
                 SupportsCustomVersions = true,
                 SupportsCustomScopes = true,
+                // Installed and update rows are all labelled machine; pip list does not say where a package lives
+                ReportsReliableInstalledScope = false,
                 CanDownloadInstaller = true,
                 SupportsPreRelease = true,
                 SerializesOperations = true,
@@ -127,22 +130,26 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 + $"@{proxyUri.AbsoluteUri.Replace($"{proxyUri.Scheme}://", "")}";
         }
 
-        // In-memory cache of all PyPI package names, shared across searches
-        private static string[]? _cachedNames;
-        private static DateTime _cacheTimestamp = DateTime.MinValue;
-        private static readonly object _cacheLock = new();
-        private const int CacheMaxAgeHours = 24;
-        private const int MaxSearchResults = 20;
+        private static readonly ConcurrentDictionary<
+            (string Interpreter, string PackageId),
+            CachedResolution
+        > _latestVersionCache = new();
 
-        // Shared HTTP client and bounded concurrency for version fetches
-        private static readonly HttpClient _httpClient = CreateSharedHttpClient();
-        private static readonly SemaphoreSlim _versionFetchSemaphore = new(6, 6);
+        private readonly record struct CachedResolution(string ETag, string? Version);
 
-        private static HttpClient CreateSharedHttpClient()
+        internal readonly record struct VersionResolution(
+            string? Version,
+            bool Failed,
+            string? Error = null
+        );
+
+        internal static string DescribeFailure(Exception e)
         {
-            var client = new HttpClient(CoreTools.GenericHttpClientParameters);
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(CoreData.UserAgentString);
-            return client;
+            List<string> parts = [];
+            for (Exception? current = e; current is not null; current = current.InnerException)
+                parts.Add($"{current.GetType().Name}: {current.Message}");
+
+            return string.Join(" ---> ", parts);
         }
 
         protected override IReadOnlyList<Package> FindPackages_UnSafe(string query)
@@ -150,22 +157,26 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
             INativeTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.FindPackages);
             try
             {
-                string[] allNames = GetOrRefreshIndex(logger);
-
-                string[] matches = SelectSearchMatches(query, allNames);
+                string[] names = PyPIIndexClient.GetProjectNames(
+                    logger,
+                    GetConfiguredIndexUrl(),
+                    out string servedIndexUrl
+                );
+                string[] matches = PyPIIndexClient.SelectSearchMatches(query, names);
 
                 logger.Log($"Matched {matches.Length} packages for query '{query}'");
 
-                // Fetch latest version for each match in parallel, bounded to 6 concurrent requests
-                var versionTasks = matches
-                    .Select(FetchLatestVersionAsync)
-                    .ToArray();
-                Task.WhenAll(versionTasks).GetAwaiter().GetResult();
+                RecordSearchResultIndex(matches, servedIndexUrl);
+
+                Dictionary<string, string?> latestVersions =
+                    servedIndexUrl == PyPIIndexClient.DefaultIndexUrl
+                        ? PyPIProjectClient.FetchLatestVersions(matches)
+                        : [];
 
                 List<Package> packages = [];
                 for (int i = 0; i < matches.Length; i++)
                 {
-                    string version = versionTasks[i].Result ?? "latest";
+                    string version = latestVersions.GetValueOrDefault(matches[i]) ?? "latest";
                     packages.Add(new Package(
                         CoreTools.FormatAsName(matches[i]),
                         matches[i],
@@ -186,122 +197,24 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 throw;
             }
         }
+        private readonly ConcurrentDictionary<string, byte> _customIndexSearchResults = new(
+            StringComparer.OrdinalIgnoreCase
+        );
 
-        private static string[] GetOrRefreshIndex(INativeTaskLogger logger)
+        internal void RecordSearchResultIndex(IEnumerable<string> packageIds, string servedIndexUrl)
         {
-            lock (_cacheLock)
+            bool custom = servedIndexUrl != PyPIIndexClient.DefaultIndexUrl;
+            foreach (string id in packageIds)
             {
-                if (_cachedNames is not null && (DateTime.Now - _cacheTimestamp).TotalHours < CacheMaxAgeHours)
-                    return _cachedNames;
-            }
-
-            string cacheFile = Path.Join(CoreData.UniGetUICacheDirectory_Data, "pip_simple_index.cache");
-
-            // Use file cache if fresh enough
-            if (File.Exists(cacheFile) && (DateTime.Now - File.GetLastWriteTime(cacheFile)).TotalHours < CacheMaxAgeHours)
-            {
-                logger.Log($"Loading PyPI index from file cache ({File.GetLastWriteTime(cacheFile):g})");
-                string[] cached = File.ReadAllLines(cacheFile);
-                if (cached.Length > 0)
-                {
-                    lock (_cacheLock) { _cachedNames = cached; _cacheTimestamp = File.GetLastWriteTime(cacheFile); }
-                    return cached;
-                }
-                logger.Error("PyPI index file cache was empty, re-downloading...");
-            }
-
-            // Download fresh index
-            logger.Log("Downloading PyPI simple index (one-time ~38 MB download, cached for 24 h)...");
-            using HttpClient client = new(CoreTools.GenericHttpClientParameters);
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(CoreData.UserAgentString);
-            client.DefaultRequestHeaders.Add("Accept", "application/vnd.pypi.simple.v1+json");
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, "https://pypi.org/simple/");
-            using HttpResponseMessage response = client.Send(request);
-            if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException($"PyPI simple index returned {(int)response.StatusCode} {response.ReasonPhrase}");
-
-            string json = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            string[] names = ParseSimpleIndexProjectNames(json);
-
-            logger.Log($"Downloaded {names.Length} package names from PyPI");
-
-            // Update memory cache before attempting file write so searches work even if file write fails
-            lock (_cacheLock) { _cachedNames = names; _cacheTimestamp = DateTime.Now; }
-
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
-                File.WriteAllLines(cacheFile, names);
-            }
-            catch (Exception e)
-            {
-                logger.Error($"Could not write PyPI index file cache to {cacheFile}: {e.Message}");
-            }
-
-            return names;
-        }
-
-        internal static string[] ParseSimpleIndexProjectNames(string json)
-        {
-            var projects = (JsonNode.Parse(json) as JsonObject)?["projects"] as JsonArray;
-            string[] names = projects?
-                .Select(p => p?["name"]?.GetValue<string>())
-                .Where(n => !string.IsNullOrEmpty(n))
-                .Select(n => n!)
-                .ToArray() ?? [];
-
-            if (names.Length == 0)
-                throw new InvalidDataException("PyPI simple index returned 0 packages — response may be malformed");
-
-            return names;
-        }
-
-        internal static string[] SelectSearchMatches(string query, IEnumerable<string> allNames)
-        {
-            string queryLower = query.ToLowerInvariant();
-            return allNames
-                .Where(n => n.Contains(queryLower, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(n => n.StartsWith(queryLower, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ThenBy(n => n.Length)
-                .Take(MaxSearchResults)
-                .ToArray();
-        }
-
-        private static async Task<string?> FetchLatestVersionAsync(string packageName)
-        {
-            await _versionFetchSemaphore.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                using var request = new HttpRequestMessage(
-                    HttpMethod.Get,
-                    $"https://pypi.org/pypi/{Uri.EscapeDataString(packageName)}/json"
-                );
-                using HttpResponseMessage response = await _httpClient
-                    .SendAsync(request)
-                    .ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                return (JsonNode.Parse(json) as JsonObject)?["info"]?["version"]?.GetValue<string>();
-            }
-            catch
-            {
-                return null;
-            }
-            finally
-            {
-                _versionFetchSemaphore.Release();
+                if (custom)
+                    _customIndexSearchResults[id] = 0;
+                else
+                    _customIndexSearchResults.TryRemove(id, out _);
             }
         }
 
-        private static readonly ConcurrentDictionary<
-            (string Interpreter, string PackageId),
-            CachedResolution
-        > _latestVersionCache = new();
-
-        private readonly record struct CachedResolution(string ETag, string? Version);
-
-        internal readonly record struct VersionResolution(string? Version, bool Failed);
+        internal bool CameFromCustomIndex(string packageId) =>
+            _customIndexSearchResults.ContainsKey(packageId);
 
         private readonly object _indexUpdateCheckLock = new();
         private bool _indexUpdateCheckProbed;
@@ -324,6 +237,11 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 _indexUpdateCheckProbed = false;
                 _indexUpdateCheckSupported = false;
                 _interpreterVersion = default;
+            }
+
+            lock (_pipConfigurationLock)
+            {
+                _pipConfiguration = null;
             }
         }
 
@@ -409,20 +327,74 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                     return true;
             }
 
-            try
+            return ReadPipConfiguration().Any(IsIndexConfigurationLine);
+        }
+
+        private readonly object _pipConfigurationLock = new();
+        private IReadOnlyList<string>? _pipConfiguration;
+
+        private IReadOnlyList<string> ReadPipConfiguration()
+        {
+            lock (_pipConfigurationLock)
             {
-                foreach (string line in RunPipCommand(" config list", LoggableTaskType.OtherTask))
+                if (_pipConfiguration is not null)
+                    return _pipConfiguration;
+
+                try
                 {
-                    if (IsIndexConfigurationLine(line))
-                        return true;
+                    _pipConfiguration = RunPipCommand(
+                        " config list",
+                        LoggableTaskType.OtherTask,
+                        RedactUrlCredentials
+                    );
                 }
+                catch (Exception e)
+                {
+                    Logger.Warn($"Pip: the pip configuration could not be read ({e.Message})");
+                    _pipConfiguration = [];
+                }
+
+                return _pipConfiguration;
             }
-            catch (Exception e)
+        }
+
+        internal string? GetConfiguredIndexUrl()
+        {
+            string? environmentValue = Environment.GetEnvironmentVariable("PIP_INDEX_URL");
+            return string.IsNullOrWhiteSpace(environmentValue)
+                ? ResolveConfiguredIndexUrl(null, ReadPipConfiguration())
+                : environmentValue.Trim();
+        }
+
+        internal static string? ResolveConfiguredIndexUrl(
+            string? environmentValue,
+            IEnumerable<string> configurationLines
+        )
+        {
+            if (!string.IsNullOrWhiteSpace(environmentValue))
+                return environmentValue.Trim();
+
+            string? globalValue = null;
+            foreach (string line in configurationLines)
             {
-                Logger.Warn($"Pip: the pip configuration could not be read ({e.Message})");
+                int separator = line.IndexOf('=');
+                if (separator < 0)
+                    continue;
+
+                string key = line[..separator].Trim();
+                string value = line[(separator + 1)..].Trim();
+                if (value.Length >= 2 && (value[0] is '\'' or '"') && value[^1] == value[0])
+                    value = value[1..^1];
+                if (value.Length == 0)
+                    continue;
+
+                if (key.Equals("install.index-url", StringComparison.OrdinalIgnoreCase))
+                    return value;
+                if (key.Equals("global.index-url", StringComparison.OrdinalIgnoreCase))
+                    globalValue = value;
             }
 
-            return false;
+            return globalValue;
         }
 
         private string? DetectInterpreterVersion()
@@ -579,6 +551,11 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 Logger.Debug(
                     $"Pip: the latest version of {packageId} could not be resolved: {e.Message}"
                 );
+                PackageListingScope.ReportIncomplete(e);
+
+                string reason = token.IsCancellationRequested
+                    ? $"the update check ran out of time before this lookup finished: {DescribeFailure(e)}"
+                    : DescribeFailure(e);
 
                 if (
                     _latestVersionCache.TryGetValue(
@@ -586,9 +563,9 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                         out CachedResolution known
                     )
                 )
-                    return new VersionResolution(known.Version, false);
+                    return new VersionResolution(known.Version, false, reason);
 
-                return new VersionResolution(null, true);
+                return new VersionResolution(null, true, reason);
             }
             finally
             {
@@ -749,7 +726,7 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
         private IReadOnlyList<Package> GetAvailableUpdatesFromCli()
         {
             return ParseAvailableUpdates(
-                RunPipCommand(" list --outdated " + GetProxyArgument(), LoggableTaskType.ListUpdates),
+                RunPipCommand(" list --outdated " + GetListingFormatArgument() + GetProxyArgument(), LoggableTaskType.ListUpdates),
                 DefaultSource,
                 this
             );
@@ -761,7 +738,7 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
             try
             {
                 IReadOnlyList<Package> installed = ParseInstalledPackages(
-                    RunPipCommand(" list " + GetProxyArgument(), LoggableTaskType.ListInstalledPackages),
+                    RunPipCommand(" list " + GetListingFormatArgument() + GetProxyArgument(), LoggableTaskType.ListInstalledPackages),
                     DefaultSource,
                     this
                 );
@@ -792,6 +769,7 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 Task.WhenAll(resolutions).GetAwaiter().GetResult();
 
                 int failures = 0;
+                string? firstFailure = null;
                 List<Package> packages = [];
                 for (int i = 0; i < installed.Count; i++)
                 {
@@ -799,8 +777,19 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                     if (resolution.Failed)
                     {
                         failures++;
+                        firstFailure ??= $"{installed[i].Id}: {resolution.Error}";
+                        logger.Error(
+                            $"The latest version of {installed[i].Id} could not be resolved: "
+                                + resolution.Error
+                        );
                         continue;
                     }
+
+                    if (resolution.Error is not null)
+                        logger.Log(
+                            $"The latest version of {installed[i].Id} could not be refreshed, "
+                                + $"keeping the last known one: {resolution.Error}"
+                        );
 
                     if (resolution.Version is null)
                         continue;
@@ -821,11 +810,12 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                     );
                 }
 
-                if (failures > installed.Count / 4)
-                    throw new HttpRequestException(
+                if (failures > 0)
+                    PackageListingScope.ReportIncomplete(new HttpRequestException(
                         $"{failures} of {installed.Count} version lookups against "
-                            + $"{DefaultSource.Url} failed, the update list would be incomplete"
-                    );
+                            + $"{DefaultSource.Url} failed, the update list would be incomplete. "
+                            + $"First failure: {firstFailure}"
+                    ));
 
                 logger.Log($"Found {packages.Count} updates, {failures} lookups failed");
                 logger.Close(0);
@@ -842,14 +832,28 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
         protected override IReadOnlyList<Package> GetInstalledPackages_UnSafe()
         {
             return ParseInstalledPackages(
-                RunPipCommand(" list " + GetProxyArgument(), LoggableTaskType.ListInstalledPackages),
+                RunPipCommand(" list -v " + GetListingFormatArgument() + GetProxyArgument(), LoggableTaskType.ListInstalledPackages),
                 DefaultSource,
                 this
             );
         }
 
-        private IReadOnlyList<string> RunPipCommand(string arguments, LoggableTaskType taskType)
+        private static string GetListingFormatArgument() =>
+            PackageListingScope.IsListingOnly ? "--format=columns " : "";
+
+        [GeneratedRegex(@"(?<=://)[^/?#\r\n]*@", RegexOptions.CultureInvariant)]
+        private static partial Regex UrlCredentialsPattern();
+
+        internal static string RedactUrlCredentials(string text) =>
+            UrlCredentialsPattern().Replace(text, "****@");
+
+        private IReadOnlyList<string> RunPipCommand(
+            string arguments,
+            LoggableTaskType taskType,
+            Func<string, string>? redactLog = null
+        )
         {
+            redactLog ??= static text => text;
             using Process p = new()
             {
                 StartInfo = new ProcessStartInfo
@@ -865,6 +869,8 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
             };
 
             IProcessTaskLogger logger = TaskLogger.CreateNew(taskType, p);
+            // Redirected Python output otherwise uses the ANSI code page, which garbles non-ASCII paths.
+            p.StartInfo.Environment["PYTHONIOENCODING"] = "utf-8";
 
             p.Start();
             RegisterListingProcess(p);
@@ -873,13 +879,23 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
             List<string> outputLines = [];
             while ((line = p.StandardOutput.ReadLine()) is not null)
             {
-                logger.AddToStdOut(line);
+                logger.AddToStdOut(redactLog(line));
                 outputLines.Add(line);
             }
 
-            logger.AddToStdErr(p.StandardError.ReadToEnd());
+            string error = redactLog(p.StandardError.ReadToEnd());
+            logger.AddToStdErr(error);
             p.WaitForExit();
             logger.Close(p.ExitCode);
+
+            if (p.ExitCode != 0)
+            {
+                var failure = new InvalidOperationException(
+                    $"{Name} exited with code {p.ExitCode} while listing packages: {error.Trim()}"
+                );
+                Logger.Warn(failure.Message);
+                PackageListingScope.ReportIncomplete(failure);
+            }
 
             return outputLines;
         }
@@ -910,33 +926,54 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
         )
         {
             bool dashesPassed = false;
+            bool headerPassed = false;
+            bool hasContent = false;
+            string? header = null;
+            (int Start, int End)? locationColumn = null;
+            string? malformedRow = null;
             List<Package> packages = [];
             int requiredElements = expectAvailableVersion ? 3 : 2;
 
             foreach (string line in outputLines)
             {
-                if (!dashesPassed)
+                string[] elements = Regex
+                    .Replace(line.Trim(), " {2,}", " ")
+                    .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (elements.Length == 0 || FALSE_PACKAGE_IDS.Contains(elements[0]))
                 {
-                    if (line.Contains("----"))
+                    if (elements.Length > 0 && elements[0] == "Package")
                     {
-                        dashesPassed = true;
+                        hasContent = true;
+                        headerPassed = elements.Length >= 2 && elements[1] == "Version"
+                            && (!expectAvailableVersion || (elements.Length >= 3 && elements[2] == "Latest"));
+                        // `pip list -v` adds each package's site-packages folder in a Location column.
+                        header = expectAvailableVersion ? null : line;
                     }
                     continue;
                 }
 
-                string[] elements = Regex
-                    .Replace(line.Trim(), " {2,}", " ")
-                    .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                hasContent = true;
+                if (!dashesPassed)
+                {
+                    if (elements.Length >= requiredElements && elements.All(element => element.All(character => character == '-')))
+                    {
+                        dashesPassed = true;
+                        locationColumn = header is null ? null : FindColumn(header, line, "Location");
+                    }
+                    continue;
+                }
+
                 if (elements.Length < requiredElements)
                 {
+                    malformedRow ??= line;
                     continue;
                 }
 
                 if (
-                    FALSE_PACKAGE_IDS.Contains(elements[0])
-                    || FALSE_PACKAGE_VERSIONS.Contains(elements[1])
+                    FALSE_PACKAGE_VERSIONS.Contains(elements[1])
                 )
                 {
+                    malformedRow ??= line;
                     continue;
                 }
 
@@ -959,10 +996,63 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                             manager,
                             new(PackageScope.Global)
                         )
+                        {
+                            InstallLocation = locationColumn is { } column
+                                ? IPackage.NormalizeInstallLocation(SliceByCodePoints(line, column.Start, column.End))
+                                : null,
+                        }
                 );
             }
 
+            if ((hasContent && (!headerPassed || !dashesPassed)) || malformedRow is not null)
+                PackageListingScope.ReportIncomplete(new InvalidDataException(
+                    malformedRow is not null
+                        ? $"Pip returned a malformed package row: {malformedRow}"
+                        : "Pip did not return the expected package table header."
+                ));
+
             return packages;
+        }
+
+        // pip pads its table by Python string length, which counts code points, not UTF-16 units.
+        private static string SliceByCodePoints(string line, int start, int end)
+        {
+            var text = new System.Text.StringBuilder();
+            int index = 0;
+            foreach (System.Text.Rune rune in line.EnumerateRunes())
+            {
+                if (index >= end)
+                    break;
+                if (index >= start)
+                    text.Append(rune.ToString());
+                index++;
+            }
+
+            return text.ToString();
+        }
+
+        // The span of the dashes under the column whose header is exactly the given title.
+        private static (int Start, int End)? FindColumn(string header, string dashes, string title)
+        {
+            int start = -1;
+            for (int i = 0; i <= dashes.Length; i++)
+            {
+                bool dash = i < dashes.Length && dashes[i] == '-';
+                if (dash && start < 0)
+                {
+                    start = i;
+                }
+                else if (!dash && start >= 0)
+                {
+                    if (header.Length >= start + title.Length
+                        && string.CompareOrdinal(header, start, title, 0, title.Length) == 0
+                        && (header.Length == start + title.Length || header[start + title.Length] == ' '))
+                        return (start, i);
+                    start = -1;
+                }
+            }
+
+            return null;
         }
 
         public override IReadOnlyList<string> FindCandidateExecutableFiles()
@@ -1317,23 +1407,7 @@ namespace UniGetUI.PackageEngine.Managers.PipManager
                 EnvironmentVariableTarget.Process
             );
 
-            // Pre-warm the package name index in the background so the first search doesn't
-            // need to wait for the ~38 MB download inside the search timeout window.
-            Task.Run(() =>
-            {
-                var logger = TaskLogger.CreateNew(LoggableTaskType.FindPackages);
-                try
-                {
-                    GetOrRefreshIndex(logger);
-                    logger.Close(0);
-                }
-                catch (Exception e)
-                {
-                    logger.Error(e);
-                    logger.Close(1);
-                    Logger.Warn($"Pip: background index pre-warm failed: {e.Message}");
-                }
-            });
+            _ = PyPIIndexClient.PreWarmIndexAsync(GetConfiguredIndexUrl);
         }
     }
 }

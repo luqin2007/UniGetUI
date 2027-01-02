@@ -27,6 +27,20 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
 
         public override bool ExpectsInstalledPackages => true;
 
+        private readonly PublishedListing _installedRows = new();
+        private readonly PublishedListing _updateRows = new();
+
+        /// <summary>
+        /// The installed rows of the latest listing, for the Microsoft Store manager to compare its
+        /// own with, waiting up to
+        /// <paramref name="wait"/> while one is running; null when there is none, it failed, or it
+        /// takes longer.
+        /// </summary>
+        public IReadOnlyList<IPackage>? PeekInstalledRows(TimeSpan wait) => _installedRows.Peek(wait);
+
+        /// <summary>The update rows of the latest listing, under the same terms as <see cref="PeekInstalledRows"/>.</summary>
+        public IReadOnlyList<IPackage>? PeekUpdateRows(TimeSpan wait) => _updateRows.Peek(wait);
+
         protected override IEnumerable<ManagerMaintenanceAction> GetExtraMaintenanceActions()
         {
             if (!OperatingSystem.IsWindows())
@@ -319,6 +333,9 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
                 && helper.ReportedUpdateNotApplicable(processOutput, returnCode);
         }
 
+        public bool ReportedUnconfirmedUpgradeLookup(IPackage package) =>
+            WinGetPkgOperationHelper.ReportedUnconfirmedUpgradeLookup(package);
+
         public bool ReportedDifferentInstallTechnology(IReadOnlyList<string> processOutput) =>
             WinGetPkgOperationHelper.ReportedDifferentInstallTechnology(processOutput);
 
@@ -328,13 +345,48 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
         public bool ReportedApplicationCurrentlyRunning(int returnCode) =>
             WinGetPkgOperationHelper.ReportedApplicationCurrentlyRunning(returnCode);
 
+        public bool ReportedWindowsInstallerBusy(IReadOnlyList<string> processOutput, int returnCode) =>
+            WinGetPkgOperationHelper.ReportedWindowsInstallerBusy(processOutput, returnCode);
+
+        public Task WaitForWindowsInstallerAsync(CancellationToken cancellationToken) =>
+            WindowsInstallerLock.WaitBeforeRetryAsync(cancellationToken);
+
         public bool HonorsIntegrityCheckSkipWhenElevated =>
             SelectedCliToolKind is WinGetCliToolKind.BundledPinget;
+
+        protected override bool IsUpdateSuppressed(UniGetUI.PackageEngine.Interfaces.IPackage update) =>
+            WinGetPkgOperationHelper.IsStuckUpgradeLoop(update);
 
         public override bool CanUpdateToExactVersion =>
             SelectedCliToolKind is WinGetCliToolKind.SystemWinGet
             && Capabilities.SupportsCustomVersions
             && Capabilities.CanListVersions;
+
+        // When an installed program's version falls outside every version range its manifests map
+        // to Apps & Features, WinGet reports it as an approximate version: "< 3.15.2" (older than
+        // the oldest known release) or "> 3.15.2" (newer than the newest). The default comparison
+        // drops the prefix, so "< 3.15.2" read as 3.15.2 and the update to 3.15.2 was hidden as
+        // already installed (#3889). Order them as WinGet's own Version does: by the base version,
+        // then "< X" < "X" < "> X".
+        public override int? CompareVersions(string versionA, string versionB)
+        {
+            var (baseA, boundA) = SplitApproximateVersion(versionA);
+            var (baseB, boundB) = SplitApproximateVersion(versionB);
+            return base.CompareVersions(baseA, baseB) switch
+            {
+                0 => boundA.CompareTo(boundB),
+                var comparison => comparison,
+            };
+        }
+
+        private static (string BaseVersion, int Bound) SplitApproximateVersion(string version)
+        {
+            if (version.StartsWith("< ", StringComparison.Ordinal))
+                return (version[2..], -1);
+            if (version.StartsWith("> ", StringComparison.Ordinal))
+                return (version[2..], 1);
+            return (version, 0);
+        }
 
         protected override IReadOnlyList<Package> FindPackages_UnSafe(string query)
         {
@@ -343,17 +395,20 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
 
         protected override IReadOnlyList<Package> GetAvailableUpdates_UnSafe()
         {
-            return WinGetHelper
-                .Instance.GetAvailableUpdates_UnSafe()
-                .Where(p => p.Id != "Chocolatey.Chocolatey")
-                .ToArray();
+            return _updateRows
+                .Run(() =>
+                    WinGetHelper
+                        .Instance.GetAvailableUpdates_UnSafe()
+                        .Where(p => p.Id != "Chocolatey.Chocolatey")
+                        .ToArray()
+                );
         }
 
         protected override IReadOnlyList<Package> GetInstalledPackages_UnSafe()
         {
             try
             {
-                var packages = WinGetHelper.Instance.GetInstalledPackages_UnSafe();
+                var packages = _installedRows.Run(WinGetHelper.Instance.GetInstalledPackages_UnSafe);
                 NO_PACKAGES_HAVE_BEEN_LOADED = false;
                 return packages;
             }
@@ -361,6 +416,68 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
             {
                 NO_PACKAGES_HAVE_BEEN_LOADED = true;
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// The latest result of a listing, kept for another manager to compare its own with. A
+        /// reader waits while a listing runs, so it is not handed the previous one, and before the
+        /// first listing has finished, since at startup it may not have started yet (WinGet can
+        /// still be waiting on its CLI or COM server when the other manager has its own list).
+        /// </summary>
+        private sealed class PublishedListing
+        {
+            private readonly Lock _gate = new();
+            private readonly TaskCompletionSource _firstPublished = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            private IReadOnlyList<IPackage>? _rows;
+            private int _running;
+            private TaskCompletionSource? _done;
+
+            public IReadOnlyList<Package> Run(Func<IReadOnlyList<Package>> list)
+            {
+                TaskCompletionSource done;
+                lock (_gate)
+                {
+                    if (_running++ == 0)
+                        _done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    done = _done!;
+                }
+
+                IReadOnlyList<Package>? rows = null;
+                try
+                {
+                    rows = list();
+                    return rows;
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        _rows = rows;
+                        _firstPublished.TrySetResult();
+                        if (--_running == 0)
+                            done.TrySetResult();
+                    }
+                }
+            }
+
+            public IReadOnlyList<IPackage>? Peek(TimeSpan wait)
+            {
+                Task? pending;
+                lock (_gate)
+                {
+                    pending = _running > 0 ? _done?.Task
+                        : _firstPublished.Task.IsCompleted ? null
+                        : _firstPublished.Task;
+                }
+
+                if (pending is not null && !pending.Wait(wait))
+                    return null;
+
+                lock (_gate)
+                    return _rows;
             }
         }
 
@@ -410,6 +527,28 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
 
             // Otherwise they are Local PC
             return LocalPcSource;
+        }
+
+        public override IManagerSource? FindVirtualSource(string name, string id)
+        {
+            LocalWinGetSource[] sources =
+            [
+                LocalPcSource,
+                AndroidSubsystemSource,
+                SteamSource,
+                UbisoftConnectSource,
+                GOGSource,
+                MicrosoftStoreSource,
+            ];
+            return sources.FirstOrDefault(source => source.Name == name)
+                ?? (
+                    (
+                        id.StartsWith(@"MSIX\", StringComparison.Ordinal)
+                        || id.StartsWith(@"ARP\", StringComparison.Ordinal)
+                    ) && !id.EndsWith('\\')
+                        ? GetLocalSource(id)
+                        : null
+                );
         }
 
         public LocalWinGetSource? GetLauncherGameSource(string? localIdentifier)
@@ -1021,6 +1160,12 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
             try
             {
                 TryRepairTempFolderPermissions();
+                if (TryReloadMissingExecutable())
+                {
+                    NO_PACKAGES_HAVE_BEEN_LOADED = false;
+                    return;
+                }
+
                 if (WinGetHelper.Instance is NativeWinGetHelper)
                 {
                     if (
@@ -1113,6 +1258,8 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
                 Logger.Error(ex);
             }
         }
+
+        protected override bool IndexRefreshUpdatesOnlyCatalogues => true;
 
         public override void RefreshPackageIndexes()
         {

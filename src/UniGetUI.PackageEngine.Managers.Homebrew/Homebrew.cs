@@ -11,6 +11,7 @@ using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.ManagerClasses.Classes;
 using UniGetUI.PackageEngine.ManagerClasses.Manager;
 using UniGetUI.PackageEngine.PackageClasses;
+using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageEngine.Structs;
 
 namespace UniGetUI.PackageEngine.Managers.HomebrewManager;
@@ -38,7 +39,30 @@ public partial class Homebrew : PackageManager
             Description = CoreTools.Translate("Remove old versions and the download cache Homebrew keeps."),
             RunAsync = () => RunMaintenanceCommandAsync(Status.ExecutablePath, WithCallArguments("cleanup -s")),
         };
+
+        IReadOnlyList<string> broken = BrokenCasks;
+        if (broken.Count > 0)
+        {
+            yield return new ManagerMaintenanceAction
+            {
+                Id = "uninstall-broken-casks",
+                Title = CoreTools.Translate("Uninstall casks Homebrew can no longer find"),
+                Description = CoreTools.Translate(
+                    "Homebrew can no longer find {0}, so it cannot update them. Uninstall them, then install any you still need under their new name.",
+                    string.Join(", ", broken)
+                ),
+                RunAsync = () => RunMaintenanceCommandAsync(
+                    Status.ExecutablePath,
+                    WithCallArguments($"uninstall --cask {string.Join(' ', broken)}")
+                ),
+            };
+        }
     }
+
+    // Installed casks brew could not load during the last cask listing; set by ListInstalledByType.
+    private volatile IReadOnlyList<string> _brokenCasks = [];
+
+    internal IReadOnlyList<string> BrokenCasks => _brokenCasks;
 
     // Standard Homebrew installation paths, in priority order
     private static readonly string[] BREW_PATHS =
@@ -94,6 +118,26 @@ public partial class Homebrew : PackageManager
         DetailsHelper = new HomebrewPkgDetailsHelper(this);
         OperationHelper = new HomebrewPkgOperationHelper(this);
     }
+
+    public override void PrepareProcessEnvironment(IDictionary<string, string?> environment) =>
+        HomebrewAskpass.Apply(environment, Name);
+
+    public override void PrepareProcessEnvironment(
+        IDictionary<string, string?> environment,
+        bool isBackgroundOperation,
+        string packageName
+    ) => HomebrewAskpass.Apply(environment, packageName, isBackgroundOperation);
+
+    /// <summary>
+    /// Groups compatible macOS bulk updates into one Homebrew invocation so sudo can reuse its
+    /// ordinary authorization ticket between packages in the group.
+    /// </summary>
+    public IReadOnlySet<IPackage> RegisterUpdateBatches(
+        IReadOnlyList<(IPackage Package, InstallOptions Options)> updates
+    ) =>
+        OperationHelper is HomebrewPkgOperationHelper helper
+            ? helper.RegisterUpdateBatches(updates)
+            : new HashSet<IPackage>(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// The sources Homebrew serves from its API without a tap: formulae everywhere, casks on macOS
@@ -156,6 +200,18 @@ public partial class Homebrew : PackageManager
         CreateNoWindow = true,
     };
 
+    internal ProcessStartInfo MakeBrewStartInfo(IReadOnlyList<string> arguments)
+    {
+        ProcessStartInfo startInfo = MakeBrewStartInfo("");
+        startInfo.Arguments = "";
+        startInfo.ArgumentList.Clear();
+        foreach (string argument in Status.ExecutableCallArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            startInfo.ArgumentList.Add(argument);
+        foreach (string argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
     protected override void _loadManagerVersion(out string version)
     {
         using var p = new Process { StartInfo = MakeBrewStartInfo("--version") };
@@ -169,13 +225,7 @@ public partial class Homebrew : PackageManager
 
     public override void RefreshPackageIndexes()
     {
-        using var p = new Process { StartInfo = MakeBrewStartInfo("update") };
-        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.RefreshIndexes, p);
-        p.Start();
-        logger.AddToStdOut(p.StandardOutput.ReadToEnd());
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
-        p.WaitForExit();
-        logger.Close(p.ExitCode);
+        RunBrewListing("update", LoggableTaskType.RefreshIndexes);
     }
 
     // ── Package listing ────────────────────────────────────────────────────
@@ -183,39 +233,32 @@ public partial class Homebrew : PackageManager
     protected override IReadOnlyList<Package> FindPackages_UnSafe(string query)
     {
         var packages = new List<Package>();
+        packages.AddRange(FindPackagesByType(query, "--formula", "Homebrew"));
+        if (OperatingSystem.IsMacOS())
+            packages.AddRange(FindPackagesByType(query, "--cask", "Homebrew Cask"));
+        return packages;
+    }
 
-        IManagerSource formulaeSource = SourcesHelper.Factory.GetSourceOrDefault("Homebrew");
-        IManagerSource caskSource = SourcesHelper.Factory.GetSourceOrDefault("Homebrew Cask");
-        IManagerSource currentSection = formulaeSource;
-
-        using var p = new Process { StartInfo = MakeBrewStartInfo($"search {query}") };
-        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.FindPackages, p);
-        p.Start();
-
-        string? line;
-        while ((line = p.StandardOutput.ReadLine()) is not null)
+    private IEnumerable<Package> FindPackagesByType(string query, string typeFlag, string sourceName)
+    {
+        IManagerSource source = SourcesHelper.Factory.GetSourceOrDefault(sourceName);
+        // Redirected `brew search` output has no Formulae/Casks headings.
+        foreach (var line in RunBrewListing($"search {typeFlag} {query}", LoggableTaskType.FindPackages).StdOut)
         {
-            logger.AddToStdOut(line);
-            if (line.StartsWith("==> Formulae")) { currentSection = formulaeSource; continue; }
-            if (line.StartsWith("==> Casks")) { currentSection = caskSource; continue; }
+            if (line.StartsWith("==>")) continue;
 
             foreach (var token in line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 var id = token.Trim();
                 if (id.Length == 0) continue;
-                packages.Add(new Package(
+                yield return new Package(
                     CoreTools.FormatAsName(id),
                     id,
                     CoreTools.Translate("Latest"),
-                    currentSection,
-                    this));
+                    source,
+                    this);
             }
         }
-
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
-        p.WaitForExit();
-        logger.Close(p.ExitCode);
-        return packages;
     }
 
     protected override IReadOnlyList<Package> GetInstalledPackages_UnSafe()
@@ -228,44 +271,44 @@ public partial class Homebrew : PackageManager
 
     private IReadOnlyList<Package> ListInstalledByType(string typeFlag, string sourceName)
     {
-        var packages = new List<Package>();
         IManagerSource source = SourcesHelper.Factory.GetSourceOrDefault(sourceName);
+        BrewOutput result = RunBrewListing(
+            $"list {typeFlag} --versions",
+            LoggableTaskType.ListInstalledPackages
+        );
+        List<(string Id, string Version)> entries = ParseListVersionsOutput(result.StdOut);
 
-        using var p = new Process { StartInfo = MakeBrewStartInfo($"list {typeFlag} --versions") };
-        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.ListInstalledPackages, p);
-        p.Start();
+        if (typeFlag == "--cask" && result.ExitCode == 0)
+            _brokenCasks = [];
 
-        string? line;
-        while ((line = p.StandardOutput.ReadLine()) is not null)
+        if (result.ExitCode != 0 && typeFlag == "--cask" && !ListingCancellationToken.IsCancellationRequested)
         {
-            logger.AddToStdOut(line);
-            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 2) continue;
-            var id = parts[0].Trim();
-            var version = parts[1].Trim();
-            packages.Add(new Package(CoreTools.FormatAsName(id), id, version, source, this));
+            // brew loads every cask before printing any, so one it cannot load leaves stdout empty.
+            if (TryReadCasksFromCaskroom(out var fromCaskroom))
+            {
+                List<string> broken = ParseBrokenCasks(result.StdErr);
+                _brokenCasks = [.. broken.Where(token => fromCaskroom.Any(cask => cask.Id == token))];
+                LogCaskListingRecovered(result.StdErr, broken, listedAny: entries.Count > 0);
+                return ToPackages(MergeInstalledEntries(entries, fromCaskroom), source);
+            }
         }
 
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
-        p.WaitForExit();
-        logger.Close(p.ExitCode);
-        return packages;
+        ThrowIfListingFailed(result.ExitCode, result.StdErr);
+        return ToPackages(entries, source);
     }
 
-    // "brew outdated --verbose" prints a different comparison operator per package type:
-    //   Formula: "name (old_version) < new_version"  (versions are comparable)
-    //   Cask:    "name (old_version) != new_version" (versions are opaque strings)
-    // Both operators must be accepted, otherwise cask updates are silently dropped.
-    [GeneratedRegex(@"^(\S+)\s+\(([^)]+)\)\s+(?:<|!=)\s+(.+)$")]
-    private static partial Regex OutdatedLineRegex();
+    private List<Package> ToPackages(IEnumerable<(string Id, string Version)> entries, IManagerSource source) =>
+        [.. entries.Select(e => new Package(CoreTools.FormatAsName(e.Id), e.Id, e.Version, source, this))];
 
-    protected override IReadOnlyList<Package> GetAvailableUpdates_UnSafe()
+    private readonly record struct BrewOutput(List<string> StdOut, string StdErr, int ExitCode);
+
+    private BrewOutput RunBrewListing(string arguments, LoggableTaskType taskType)
     {
-        IReadOnlyList<IPackage> installed = GetInstalledPackages();
-
-        using var p = new Process { StartInfo = MakeBrewStartInfo("outdated --verbose") };
-        IProcessTaskLogger logger = TaskLogger.CreateNew(LoggableTaskType.ListUpdates, p);
+        using var p = new Process { StartInfo = MakeBrewStartInfo(arguments) };
+        IProcessTaskLogger logger = TaskLogger.CreateNew(taskType, p);
         p.Start();
+        // Drain stderr concurrently so a chatty stderr cannot fill its pipe and stall brew.
+        Task<string> stderr = p.StandardError.ReadToEndAsync();
 
         var lines = new List<string>();
         string? line;
@@ -275,21 +318,165 @@ public partial class Homebrew : PackageManager
             lines.Add(line);
         }
 
-        logger.AddToStdErr(p.StandardError.ReadToEnd());
+        string error = stderr.GetAwaiter().GetResult();
+        logger.AddToStdErr(error);
         p.WaitForExit();
         logger.Close(p.ExitCode);
+        return new BrewOutput(lines, error, p.ExitCode);
+    }
 
-        return ParseAvailableUpdates(lines, installed);
+    internal static List<(string Id, string Version)> ParseListVersionsOutput(IEnumerable<string> lines)
+    {
+        var entries = new List<(string, string)>();
+        foreach (var line in lines)
+        {
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            entries.Add((parts[0].Trim(), parts[1].Trim()));
+        }
+        return entries;
+    }
+
+    // e.g. "Error: Cask 'powershell' is unavailable: No Cask with this name exists."
+    // Tokens are restricted to Homebrew's charset, since they are passed back to `brew uninstall`.
+    [GeneratedRegex(@"^Error: Cask '([a-z0-9][a-z0-9@._+-]*)'", RegexOptions.Multiline)]
+    private static partial Regex CaskErrorRegex();
+
+    internal static List<string> ParseBrokenCasks(string stderr) =>
+        [.. CaskErrorRegex().Matches(stderr).Select(m => m.Groups[1].Value).Distinct(StringComparer.Ordinal)];
+
+    private static void LogCaskListingRecovered(string stderr, List<string> broken, bool listedAny)
+    {
+        string error = stderr.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("Error:"))
+            ?? stderr.Trim().Split('\n')[0].Trim();
+        string what = listedAny ? "listed only some casks" : "listed no cask";
+        Logger.Warn(
+            broken.Count > 0
+                ? $"Homebrew cannot load the installed cask(s) {string.Join(", ", broken)}, so `brew list --cask "
+                    + $"--versions` failed and {what} ({error}). Installed casks were read from the Caskroom instead; "
+                    + "uninstalling the cask(s) from the Manager Health page fixes this."
+                : $"`brew list --cask --versions` failed and {what} ({error}). Installed casks were read from the "
+                    + "Caskroom instead."
+        );
+    }
+
+    private bool TryReadCasksFromCaskroom(out List<(string Id, string Version)> casks)
+    {
+        casks = [];
+        BrewOutput caskroom = RunBrewListing("--caskroom", LoggableTaskType.ListInstalledPackages);
+        string path = caskroom.StdOut.FirstOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "";
+        if (caskroom.ExitCode != 0 || path.Length == 0 || !Directory.Exists(path))
+            return false;
+
+        try
+        {
+            casks = ReadInstalledCasks(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warn($"Could not read the Homebrew Caskroom at {path}: {ex.Message}");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Lists installed casks and their versions from the Caskroom the way Homebrew does
+    /// (Caskroom.cask_installed_version), without loading any cask definition.
+    /// </summary>
+    internal static List<(string Id, string Version)> ReadInstalledCasks(string caskroomPath)
+    {
+        var tokens = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var dir in new DirectoryInfo(caskroomPath).EnumerateDirectories())
+        {
+            // A cask renamed upstream may leave its old token as a symlink to the new one.
+            FileSystemInfo? target = dir.LinkTarget is null ? null : dir.ResolveLinkTarget(returnFinalTarget: true);
+            tokens.Add(target?.Name ?? dir.Name);
+        }
+
+        var casks = new List<(string, string)>();
+        foreach (var token in tokens)
+        {
+            var caskDir = new DirectoryInfo(Path.Combine(caskroomPath, token));
+            if (!caskDir.Exists || caskDir.LinkTarget is not null) continue;
+
+            var metadata = new DirectoryInfo(Path.Combine(caskDir.FullName, ".metadata"));
+            if (!metadata.Exists) continue;
+
+            // The newest install is the timestamp directory with the greatest name, across versions.
+            DirectoryInfo? latest = metadata
+                .EnumerateDirectories()
+                .SelectMany(version => version.EnumerateDirectories())
+                .MaxBy(timestamp => timestamp.Name, StringComparer.Ordinal);
+            if (latest is null) continue;
+
+            string casksDir = Path.Combine(latest.FullName, "Casks");
+            if (!File.Exists(Path.Combine(casksDir, token + ".json"))
+                && !File.Exists(Path.Combine(casksDir, token + ".rb")))
+                continue;
+
+            casks.Add((token, latest.Parent!.Name));
+        }
+        return casks;
+    }
+
+    internal static List<(string Id, string Version)> MergeInstalledEntries(
+        IEnumerable<(string Id, string Version)> listed,
+        IEnumerable<(string Id, string Version)> fromCaskroom)
+    {
+        var merged = listed.ToList();
+        var seen = new HashSet<string>(merged.Select(e => e.Id), StringComparer.Ordinal);
+        merged.AddRange(fromCaskroom.Where(e => seen.Add(e.Id)));
+        return merged;
+    }
+
+    private void ThrowIfListingFailed(int exitCode, string error)
+    {
+        if (exitCode != 0)
+        {
+            var failure = new InvalidOperationException(
+                $"{Name} exited with code {exitCode} while listing packages: {error.Trim()}"
+            );
+            Logger.Warn(failure.Message);
+            PackageListingScope.ReportIncomplete(failure);
+        }
+    }
+
+    // "brew outdated --verbose" prints a different comparison operator per package type:
+    //   Formula: "name (old_version) < new_version"  (versions are comparable)
+    //   Cask:    "name (old_version) != new_version" (versions are opaque strings)
+    // Both operators must be accepted, otherwise cask updates are silently dropped.
+    [GeneratedRegex(@"^(\S+)\s+\(([^)]+)\)\s+(<|!=)\s+(.+)$")]
+    private static partial Regex OutdatedLineRegex();
+
+    protected override IReadOnlyList<Package> GetAvailableUpdates_UnSafe()
+    {
+        // Sources (formula or cask) come from the installed list, so it must have succeeded.
+        IReadOnlyList<IPackage> installed = GetInstalledPackages(out bool installedFailed);
+        if (installedFailed)
+        {
+            var failure = new InvalidOperationException(
+                $"{Name} could not list its installed packages, so its updates cannot be checked."
+            );
+            Logger.Warn(failure.Message);
+            PackageListingScope.ReportIncomplete(failure);
+        }
+
+        BrewOutput result = RunBrewListing("outdated --verbose", LoggableTaskType.ListUpdates);
+        ThrowIfListingFailed(result.ExitCode, result.StdErr);
+
+        return ParseAvailableUpdates(result.StdOut, installed);
     }
 
     internal IReadOnlyList<Package> ParseAvailableUpdates(
         IEnumerable<string> lines,
         IEnumerable<IPackage> installedPackages)
     {
-        // Build a lookup of installed packages to retrieve their sources (Formula vs Cask)
-        Dictionary<string, IPackage> installed = [];
+        // A formula and cask may share an ID, so retain both identities.
+        Dictionary<(bool IsCask, string Id), IPackage> installed = [];
         foreach (var pkg in installedPackages)
-            installed.TryAdd(pkg.Id, pkg);
+            installed.TryAdd((pkg.Source.Name == "Homebrew Cask", pkg.Id), pkg);
 
         var packages = new List<Package>();
         foreach (var line in lines)
@@ -299,11 +486,17 @@ public partial class Homebrew : PackageManager
 
             var id = m.Groups[1].Value.Trim();
             var oldVersion = m.Groups[2].Value.Trim();
-            var newVersion = m.Groups[3].Value.Trim();
+            bool isCask = m.Groups[3].Value == "!=";
+            var newVersion = m.Groups[4].Value.Trim();
 
-            installed.TryGetValue(id, out var installedPkg);
+            installed.TryGetValue((isCask, id), out var installedPkg);
+            // `outdated` qualifies tapped names (owner/tap/name), while `list --versions` does not.
+            if (installedPkg is null && id.Contains('/'))
+                installed.TryGetValue((isCask, id[(id.LastIndexOf('/') + 1)..]), out installedPkg);
+
             var source = installedPkg?.Source
-                ?? SourcesHelper.Factory.GetSourceOrDefault("Homebrew");
+                ?? SourcesHelper.Factory.GetSourceOrDefault(isCask ? "Homebrew Cask" : "Homebrew");
+            id = installedPkg?.Id ?? id;
 
             packages.Add(new Package(
                 CoreTools.FormatAsName(id),
@@ -315,5 +508,18 @@ public partial class Homebrew : PackageManager
         }
 
         return packages;
+    }
+
+    internal IReadOnlySet<(string Source, string Id)> GetCurrentlyOutdatedPackages()
+    {
+        IReadOnlyList<IPackage> installed = GetInstalledPackages(out bool installedFailed);
+        if (installedFailed)
+            throw new InvalidOperationException($"{Name} could not list installed packages after an update.");
+
+        BrewOutput result = RunBrewListing("outdated --verbose", LoggableTaskType.ListUpdates);
+        ThrowIfListingFailed(result.ExitCode, result.StdErr);
+        return ParseAvailableUpdates(result.StdOut, installed)
+            .Select(package => (package.Source.Name, package.Id))
+            .ToHashSet();
     }
 }

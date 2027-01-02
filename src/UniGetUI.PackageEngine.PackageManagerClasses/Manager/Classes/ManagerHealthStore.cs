@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -20,6 +22,8 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Classes
         private static readonly AsyncLocal<Func<DateTime>?> ClockOverride = new();
 
         public static DateTime Now => ClockOverride.Value?.Invoke() ?? DateTime.UtcNow;
+
+        public static DateTime SessionStartedUtc { get; } = DateTime.UtcNow;
 
         public static IDisposable UseClock(Func<DateTime> clock)
         {
@@ -58,7 +62,8 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Classes
             TimeSpan duration,
             int packageCount,
             Exception? failure,
-            Exception? fastRepairCause
+            Exception? fastRepairCause,
+            Exception? incomplete = null
         )
         {
             lock (Gate)
@@ -82,17 +87,32 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Classes
                     listing.LastFastRepairReason = Describe(fastRepairCause);
                 }
 
-                if (failure is null)
+                if (failure is null && incomplete is not null)
+                {
+                    listing.LastIncompleteUtc = now;
+                    listing.LastIncompleteReason = Describe(incomplete, withType: false);
+                    listing.ConsecutiveFailures = 0;
+                    listing.FailureStreakStartUtc = null;
+                }
+                else if (failure is null)
                 {
                     listing.LastSuccessUtc = now;
                     listing.ConsecutiveFailures = 0;
+                    listing.FailureStreakStartUtc = null;
                     listing.LastPackageCount = packageCount;
+                    listing.LastIncompleteUtc = null;
+                    listing.LastIncompleteReason = null;
                 }
                 else
                 {
+                    if (listing.ConsecutiveFailures == 0)
+                        listing.FailureStreakStartUtc = now;
+                    else
+                        listing.FailureStreakStartUtc ??= listing.LastFailureUtc;
                     listing.LastFailureUtc = now;
                     listing.LastFailureReason = Describe(failure);
-                    listing.LastFailureWasTimeout = failure is TimeoutException;
+                    listing.LastFailureWasTimeout =
+                        IsTimeout(failure) || (fastRepairCause is not null && IsTimeout(fastRepairCause));
                     listing.ConsecutiveFailures++;
                 }
 
@@ -126,9 +146,46 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Classes
             }
         }
 
-        private static string Describe(Exception failure) =>
+        private const int RpcTimeoutHResult = unchecked((int)0x8001011F);
+        private const int Win32Timeout = 1460;
+        private const int Win32WaitTimeout = 258;
+        private const int WinHttpTimeout = 12002;
+
+        internal static bool IsTimeout(Exception failure)
+        {
+            for (Exception? current = failure; current is not null; current = current.InnerException)
+            {
+                switch (current)
+                {
+                    case TimeoutException:
+                        return true;
+                    case SocketException socket when socket.SocketErrorCode is SocketError.TimedOut:
+                        return true;
+                    case Win32Exception win32
+                        when win32.NativeErrorCode is Win32Timeout or Win32WaitTimeout or WinHttpTimeout:
+                        return true;
+                }
+
+                if (IsTimeoutHResult(current.HResult))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsTimeoutHResult(int hresult) =>
+            hresult == RpcTimeoutHResult
+            || (
+                (hresult & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000)
+                && (hresult & 0xFFFF) is Win32Timeout or Win32WaitTimeout or WinHttpTimeout
+            );
+
+        private static string Describe(Exception failure, bool withType = true) =>
             UrlCredentials()
-                .Replace(Logger.Redact($"{failure.GetType().Name}: {failure.Message}"), "****@");
+                .Replace(
+                    Logger.Redact(withType ? $"{failure.GetType().Name}: {failure.Message}" : failure.Message),
+                    "****@"
+                );
 
         [GeneratedRegex(@"(?<=://)[^/?#\s@]+@")]
         private static partial Regex UrlCredentials();

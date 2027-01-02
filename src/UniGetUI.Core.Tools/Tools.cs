@@ -830,6 +830,15 @@ namespace UniGetUI.Core.Tools
                 : BigInteger.Zero;
         }
 
+        /// <summary>The version without a leading numeric epoch: "1:2.4" (dpkg, rpm, MacPorts) or "1!2.4" (PEP 440).</summary>
+        public static string WithoutEpoch(string version)
+        {
+            int epoch = version.IndexOfAny([':', '!']);
+            return epoch > 0 && !version.AsSpan(0, epoch).ContainsAnyExceptInRange('0', '9')
+                ? version[(epoch + 1)..]
+                : version;
+        }
+
         public static BigInteger? GetMajorVersion(string version)
         {
             ReadOnlySpan<char> text = version.AsSpan().Trim().TrimStart("<>= ");
@@ -972,31 +981,37 @@ namespace UniGetUI.Core.Tools
 
         public static long UACCacheGeneration => Interlocked.Read(ref _uacCacheGeneration);
 
-        public static async Task CacheUACForCurrentProcess()
+        /// <returns>False when sudo refused or was not given the password, so asking it again
+        /// would only show another prompt; true otherwise.</returns>
+        public static async Task<bool> CacheUACForCurrentProcess(
+            CancellationToken cancellationToken = default
+        )
         {
             if (Settings.Get(Settings.K.ProhibitElevation))
             {
                 Logger.Error(
                     "Elevation is prohibited, CacheUACForCurrentProcess() call will be ignored"
                 );
-                return;
+                return true;
             }
 
             var elevatorName = Path.GetFileName(CoreData.ElevatorPath);
 
             // pkexec prompts on every invocation and has no caching protocol.
             if (elevatorName == "pkexec")
-                return;
+                return true;
 
             bool isSessionCache = elevatorName != "sudo";
+            bool validated = true;
 
-            await _uacCacheLock.WaitAsync();
+            // Another operation's prompt may hold the lock for as long as it stays unanswered.
+            await _uacCacheLock.WaitAsync(cancellationToken);
             try
             {
                 if (isSessionCache && _uacCacheHeld)
                 {
                     if (await ProbeElevationCacheAsync() is not ElevationCacheState.Unavailable)
-                        return;
+                        return true;
 
                     Logger.Warn(
                         "The administrator rights cache is no longer reachable, it will be requested again"
@@ -1037,6 +1052,18 @@ namespace UniGetUI.Core.Tools
 
                 p.Start();
 
+                // Canceling the operation closes the prompt, which is all this process is doing.
+                using CancellationTokenRegistration closePrompt = cancellationToken.Register(() =>
+                {
+                    try
+                    {
+                        p.Kill(entireProcessTree: true);
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or AggregateException)
+                    {
+                    }
+                });
+
                 Task<string> stdout = p.StandardOutput.ReadToEndAsync();
                 Task<string> stderr = p.StandardError.ReadToEndAsync();
                 await Task.WhenAll(stdout, stderr);
@@ -1054,6 +1081,7 @@ namespace UniGetUI.Core.Tools
                 if (p.ExitCode != 0)
                 {
                     _uacCacheHeld = false;
+                    validated = isSessionCache;
                     Logger.Error(
                         $"The elevator could not cache administrator rights (exit code {p.ExitCode}). "
                             + "Every operation that requires elevation will ask for consent separately."
@@ -1096,6 +1124,8 @@ namespace UniGetUI.Core.Tools
             {
                 _uacCacheLock.Release();
             }
+
+            return validated;
         }
 
         private enum ElevationCacheState
@@ -1536,7 +1566,11 @@ namespace UniGetUI.Core.Tools
         /// <see cref="InternetWaitTimeout"/> so that a wrong answer from the system never blocks loading forever
         /// </summary>
         public static async Task WaitForInternetConnection() =>
-            await TaskRecycler<int>.RunOrAttachAsync_VOID(_waitForInternetConnection);
+            await TaskRecycler<int>.RunOrAttachAsync_VOID(
+                InternetConnectionWaitOverride.Value ?? _waitForInternetConnection
+            ).ConfigureAwait(false);
+
+        internal static readonly AsyncLocal<Action?> InternetConnectionWaitOverride = new();
 
         private static readonly TimeSpan InternetWaitTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan HttpCheckTimeout = TimeSpan.FromSeconds(5);
@@ -2119,14 +2153,30 @@ namespace UniGetUI.Core.Tools
                 if (character is '"' || char.IsControl(character))
                     continue;
 
-                if (character is '\'')
-                    builder.Append('\'');
+                if (IsPowerShellSingleQuote(character))
+                    builder.Append(character);
 
                 builder.Append(character);
             }
             builder.Append('\'');
             return builder.ToString();
         }
+
+        public static string EscapePowerShellSingleQuotedContent(string value)
+        {
+            StringBuilder builder = new();
+            foreach (char character in value)
+            {
+                if (IsPowerShellSingleQuote(character))
+                    builder.Append(character);
+
+                builder.Append(character);
+            }
+            return builder.ToString();
+        }
+
+        private static bool IsPowerShellSingleQuote(char character) =>
+            character is '\'' or '‘' or '’' or '‚' or '‛';
 
         public static string EscapeCommandLineArgument(string argument)
         {

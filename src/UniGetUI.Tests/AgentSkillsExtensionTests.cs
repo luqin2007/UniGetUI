@@ -5,6 +5,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -60,6 +61,8 @@ public sealed class AgentSkillsExtensionTests
         using var fixture = new AgentSkillsSettingsTestFixture();
         var sidebar = new SidebarViewModel();
         sidebar.SetExtensionEnabled(PageType.AgentSkills, true);
+        Assert.Equal([PageType.AgentSkills], sidebar.MorePages);
+        sidebar.PinPageToSidebar(PageType.AgentSkills);
         Assert.Contains(PageType.AgentSkills, sidebar.NavigationPages);
         var order = sidebar.NavigationPages.Reverse().ToArray();
         sidebar.ReorderNavigationPages(order);
@@ -269,6 +272,7 @@ public sealed class AgentSkillsExtensionTests
         Assert.True(vm.IsSourcesView);
         var control = Assert.IsType<AgentSkillsSourcesControl>(page.FindControl<ContentControl>("SourcesHost")!.Content);
         var input = Assert.Single(control.GetVisualDescendants().OfType<TextBox>());
+        Assert.Contains("search-field-standalone", input.Classes);
         input.Text = "https://skills.contoso.com";
         var added = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         control.SourcesChanged += (_, _) => added.TrySetResult();
@@ -281,12 +285,96 @@ public sealed class AgentSkillsExtensionTests
         Assert.False(vm.NeedsSetup);
         Assert.Single(page.FindControl<Grid>("SourcesWorkspace")!.GetVisualDescendants().OfType<TextBlock>(), text => text.Text == "Skill sources");
         Assert.Equal("", input.Text);
-        host.Click(Assert.Single(control.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Remove")));
+        var remove = Assert.Single(control.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Remove"));
+        Assert.Contains("secondary-action", remove.Classes);
+        host.Click(remove);
         await AwaitRefreshAsync(vm);
         Assert.Empty(AgentSkillsService.GetConfiguredSources());
         Assert.True(vm.NeedsSetup);
         Assert.Empty(vm.Skills);
         Assert.Equal(1, backend.AvailableReads);
+        return true;
+    }, CancellationToken.None);
+
+    [Theory]
+    [InlineData(720)]
+    [InlineData(1200)]
+    public Task LibraryAndSourcesInputsShareStandaloneStyleAndFitTheSourcesPane(int width) => _session.Dispatch<bool>(async () =>
+    {
+        using var fixture = new AgentSkillsSettingsTestFixture();
+        var vm = new AgentSkillsViewModel(new AgentSkillsService(new RecordingBackend()) { SkillsShDiscoveryEnabled = true });
+        vm.AgentPlugins.Stop();
+        var page = new AgentSkillsPage(vm);
+        AgentLibraryTestEvidence.AddApplicationResources(page);
+        using var host = new AgentSkillsSettingsTestWindow(page, width);
+
+        var search = page.FindControl<TextBox>("LibrarySearch")!;
+        Assert.True(search.IsEffectivelyVisible);
+        Assert.Contains(search.GetVisualDescendants().OfType<Border>(), child => child.Name == "SearchFieldStandaloneUnderline");
+        foreach (var name in new[] { "SourceInput", "MarketplaceInput", "PluginInput", "CatalogSearch", "SourceMarketplaceInput" })
+        {
+            var box = page.FindControl<TextBox>(name)!;
+            Assert.Contains("search-field-standalone", box.Classes);
+            Assert.Same(search.Template, box.Template);
+        }
+        Assert.Contains("secondary-action", page.FindControl<Button>("SourceAddMarketplaceButton")!.Classes);
+        var library = page.FindControl<Grid>("LibraryWorkspace")!;
+        foreach (var label in new[] { "Add skill source", "Add marketplace" })
+            Assert.Contains("secondary-action", Assert.Single(library.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, label)).Classes);
+        var marketplaces = page.FindControl<Grid>("PluginMarketplacesPane")!;
+        foreach (var label in new[] { "Refresh marketplace", "Remove marketplace" })
+            Assert.Contains("secondary-action", Assert.Single(marketplaces.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, label)).Classes);
+
+        await SelectLibraryViewAsync(page, host, vm, (int)AgentLibraryView.Sources);
+        Assert.True(vm.ShowSkillSources);
+        Assert.True(vm.ShowPluginMarketplaces);
+        vm.AgentPlugins.ShowAddMarketplaceCommand.Execute(null);
+        host.Pump();
+        var input = page.FindControl<TextBox>("SourceMarketplaceInput")!;
+        Assert.True(input.IsEffectivelyVisible);
+        Assert.NotNull(input.GetVisualDescendants().OfType<Border>().SingleOrDefault(b => b.Name == "SearchFieldStandaloneUnderline"));
+        var add = Assert.Single(marketplaces.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Add and browse"));
+        Assert.Contains("accent", add.Classes);
+        var skillSources = page.FindControl<Grid>("SkillSourcesPane")!;
+        Assert.True(skillSources.IsEffectivelyVisible);
+        Assert.True(skillSources.Bounds.Right <= marketplaces.Bounds.Left);
+        Assert.InRange(input.Bounds.Width, 100, double.MaxValue);
+        Assert.InRange(input.Bounds.Height, 30, 40);
+        var addRight = add.TranslatePoint(new Point(add.Bounds.Width, 0), marketplaces)!.Value.X;
+        Assert.InRange(addRight, add.Bounds.Width, marketplaces.Bounds.Width);
+        var heading = page.FindControl<TextBlock>("MarketplacesHeading")!;
+        var toolFilter = page.FindControl<ComboBox>("MarketplacesToolFilter")!;
+        var headingLine = heading.TextLayout.TextLines;
+        Assert.Single(headingLine);
+        Assert.False(headingLine[0].HasCollapsed);
+        Assert.True(toolFilter.IsEffectivelyVisible);
+        Assert.InRange(toolFilter.TranslatePoint(new Point(toolFilter.Bounds.Width, 0), marketplaces)!.Value.X, 1, marketplaces.Bounds.Width);
+        if (width >= 1200)
+        {
+            Assert.Equal(0, Grid.GetRow(toolFilter));
+            Assert.True(heading.Bounds.Right <= toolFilter.Bounds.Left);
+        }
+        else
+        {
+            Assert.Equal(1, Grid.GetRow(toolFilter));
+            Assert.True(toolFilter.Bounds.Top >= heading.Bounds.Bottom);
+        }
+        Assert.True(input.Focus());
+        host.Pump();
+        AgentLibraryTestEvidence.Capture(host, $"inputs-sources-marketplace-{width}");
+
+        await SelectLibraryViewAsync(page, host, vm, (int)AgentLibraryView.Discover);
+        vm.ToggleAddSourceCommand.Execute(null);
+        vm.SearchPublicCatalog = true;
+        host.Pump();
+        AgentLibraryTestEvidence.Capture(host, $"inputs-discover-{width}");
+        vm.AgentPlugins.ShowInstallIdentifierCommand.Execute(null);
+        host.Pump();
+        page.FindControl<TextBox>("PluginInput")!.Focus();
+        host.Pump();
+        AgentLibraryTestEvidence.Capture(host, $"inputs-discover-plugin-{width}");
         return true;
     }, CancellationToken.None);
 
@@ -1275,7 +1363,7 @@ public sealed class AgentSkillsExtensionTests
         Assert.Same(selected, vm.SelectedItem);
         Assert.Equal(("review-20", "contoso/skills"), (vm.SelectedItem!.Skill!.Id, vm.SelectedItem.Source));
         Assert.InRange(Math.Abs(scroll.Offset.Y - offset.Y), 0, 1);
-        Assert.True(list.ContainerFromItem(vm.SelectedItem)!.GetVisualDescendants().OfType<Button>().First().IsFocused);
+        Assert.True(list.ContainerFromItem(vm.SelectedItem)!.IsFocused);
         Assert.Equal(readsBeforeDetails, backend.InstalledReads);
         Assert.Empty(backend.InstallCalls);
         return true;
@@ -1581,6 +1669,76 @@ public sealed class AgentSkillsExtensionTests
         return true;
     }, CancellationToken.None);
 
+    [Fact]
+    public Task ClickingAnywhereOnALibraryRowExceptItsActionsOpensDetails() => _session.Dispatch<bool>(async () =>
+    {
+        using var fixture = new AgentSkillsSettingsTestFixture();
+        var backend = new RecordingBackend();
+        backend.Installed.Add(backend.Tracked());
+        var vm = CreateInstallViewModel(backend);
+        vm.LibraryView = AgentLibraryView.Installed;
+        await vm.RefreshCommand.ExecuteAsync(null);
+        var page = new AgentSkillsPage(vm);
+        using var host = new AgentSkillsSettingsTestWindow(page, 1000, height: 700);
+        host.Pump();
+        host.Pump();
+        var provider = vm.AgentPlugins.Providers.Single(item => item.Name == "GitHub Copilot");
+        var available = new AgentPluginItem("available@awesome-copilot", "", "1", false, false);
+        var enabled = new AgentPluginItem("enabled@awesome-copilot", "", "1", true, true);
+        var disabled = new AgentPluginItem("disabled@awesome-copilot", "", "1", true, false);
+        AgentLibraryItem[] items =
+        [
+            new("available", available.Name, "", AgentLibraryItemType.Plugin, "awesome-copilot", available.Status,
+                provider.Name, false, false, true, false, null, available, provider),
+            new("enabled", enabled.Name, "", AgentLibraryItemType.Plugin, "awesome-copilot", enabled.Status,
+                provider.Name, true, true, false, true, null, enabled, provider),
+            new("disabled", disabled.Name, "", AgentLibraryItemType.Plugin, "awesome-copilot", disabled.Status,
+                provider.Name, true, false, false, false, null, disabled, provider),
+        ];
+        var review = Assert.Single(vm.Items);
+        foreach (var item in items) vm.Items.Add(item);
+        host.Pump();
+        var list = page.FindControl<ListBox>("LibraryList")!;
+
+        WrapPanel Actions(AgentLibraryItem item) => Assert.Single(
+            Assert.IsType<ListBoxItem>(list.ContainerFromItem(item)).GetVisualDescendants().OfType<WrapPanel>(),
+            panel => panel.Classes.Contains("row-actions"));
+
+        void Click(Visual target, Point at)
+        {
+            host.Pump();
+            var point = target.TranslatePoint(at, host.Window)!.Value;
+            host.Window.MouseDown(point, MouseButton.Left);
+            host.Window.MouseUp(point, MouseButton.Left);
+            host.Pump();
+        }
+
+        (AgentLibraryItem Item, string Label)[] expected =
+            [(items[0], "Install"), (items[1], "Update"), (items[1], "Disable"), (items[2], "Enable")];
+        Assert.Equal(["Install", "Update", "Disable", "Enable"], items.SelectMany(item =>
+            Actions(item).Children.OfType<Button>().Where(button => button.IsEffectivelyVisible).Select(button => (string?)button.Content)));
+        foreach (var (item, label) in expected)
+        {
+            var button = Assert.Single(Actions(item).Children.OfType<Button>(),
+                candidate => candidate.IsEffectivelyVisible && label.Equals(candidate.Content));
+            Assert.True(button.IsEffectivelyEnabled, label);
+            object? clicked = null;
+            button.Command = new CommunityToolkit.Mvvm.Input.RelayCommand<object?>(parameter => clicked = parameter);
+            Click(button, new Point(button.Bounds.Width / 2, button.Bounds.Height / 2));
+            Assert.Same(item, clicked);
+            Assert.False(vm.ShowDetails, label);
+            Assert.Equal([review, .. items], vm.Items);
+        }
+
+        var reviewRow = Assert.IsType<ListBoxItem>(list.ContainerFromItem(review));
+        var badge = reviewRow.GetVisualDescendants().OfType<Border>().First(border => border.Classes.Contains("item-status"));
+        Click(badge, new Point(badge.Bounds.Width / 2, badge.Bounds.Height / 2));
+        Assert.True(vm.ShowDetails);
+        Assert.Same(review, vm.SelectedItem);
+        vm.Stop();
+        return true;
+    }, CancellationToken.None);
+
     [Theory]
     [InlineData(700, false)]
     [InlineData(1200, false)]
@@ -1609,7 +1767,7 @@ public sealed class AgentSkillsExtensionTests
             new("long", new string('n', 200), "", AgentLibraryItemType.Plugin, new string('s', 200), enabled.Status,
                 provider.Name, true, false, false, true, null, enabled, provider),
         ];
-        vm.Items.Clear();
+        var review = Assert.Single(vm.Items);
         foreach (var item in items) vm.Items.Add(item);
         host.Pump();
         var list = page.FindControl<ListBox>("LibraryList")!;
@@ -1619,7 +1777,7 @@ public sealed class AgentSkillsExtensionTests
             var container = Assert.IsType<ListBoxItem>(list.ContainerFromItem(item));
             var row = Assert.Single(container.GetVisualDescendants().OfType<Grid>(), grid => grid.Classes.Contains("library-row"));
             var metadata = Assert.Single(row.GetVisualDescendants().OfType<Grid>(), grid => grid.Classes.Contains("row-metadata"));
-            var title = Assert.Single(row.GetVisualDescendants().OfType<Button>(), button => button.Classes.Contains("item-title"));
+            var title = Assert.Single(row.GetVisualDescendants().OfType<TextBlock>(), text => text.Classes.Contains("item-title"));
             var description = Assert.Single(row.GetVisualDescendants().OfType<TextBlock>(), text => text.Classes.Contains("description"));
             Assert.False(description.IsEffectivelyVisible);
             Assert.InRange(container.Bounds.Height, 50, 84);

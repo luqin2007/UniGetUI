@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text;
 using Avalonia;
 using Avalonia.Animation;
 using Avalonia.Animation.Easings;
 using Avalonia.Automation;
+using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Documents;
@@ -71,6 +73,8 @@ public abstract partial class AbstractPackagesPage : UserControl,
         OrderByNewVersion_Menu.IsVisible = ViewModel.RoleIsUpdateLike;
         OrderByDownloadSize_Menu.IsVisible = ViewModel.DownloadSizeColumnVisible;
         OrderByReleaseDate_Menu.IsVisible = ViewModel.ReleaseDateColumnVisible;
+        OrderByInstallerHost_Menu.IsVisible = ViewModel.InstallerHostColumnVisible;
+        OrderByPrice_Menu.IsVisible = ViewModel.PriceColumnVisible;
         PopulateColumnsSubmenu();
         if (OrderByButton.Flyout is MenuFlyout orderByFlyout)
             orderByFlyout.Opening += (_, _) => PopulateColumnsSubmenu();
@@ -84,11 +88,16 @@ public abstract partial class AbstractPackagesPage : UserControl,
             {
                 UpdateSortMenuChecks();
                 SyncOrderByButtonName();
+                UpdateSortArrows();
             }
             if (args.PropertyName is nameof(PackagesPageViewModel.DownloadSizeColumnVisible))
                 OrderByDownloadSize_Menu.IsVisible = ViewModel.DownloadSizeColumnVisible;
             if (args.PropertyName is nameof(PackagesPageViewModel.ReleaseDateColumnVisible))
                 OrderByReleaseDate_Menu.IsVisible = ViewModel.ReleaseDateColumnVisible;
+            if (args.PropertyName is nameof(PackagesPageViewModel.InstallerHostColumnVisible))
+                OrderByInstallerHost_Menu.IsVisible = ViewModel.InstallerHostColumnVisible;
+            if (args.PropertyName is nameof(PackagesPageViewModel.PriceColumnVisible))
+                OrderByPrice_Menu.IsVisible = ViewModel.PriceColumnVisible;
             if (args.PropertyName is nameof(PackagesPageViewModel.InstallerHostColumnVisible)
                                   or nameof(PackagesPageViewModel.DownloadSizeColumnVisible)
                                   or nameof(PackagesPageViewModel.ReleaseDateColumnVisible))
@@ -125,6 +134,8 @@ public abstract partial class AbstractPackagesPage : UserControl,
         InitializeToolbarOverflow();
         ViewModel.FilteredPackages.SelectionStateChanged += (_, _) => ScheduleSelectionGatesRefresh();
         PackageList.SelectionChanged += (_, _) => ScheduleSelectionGatesRefresh();
+        ViewModel.FilteredPackagesRebuilding += SaveListSelection;
+        ViewModel.FilteredPackagesRebuilt += RestoreListSelection;
         // Posted, so subclass predicates only run once their constructor has finished
         ScheduleSelectionGatesRefresh();
 
@@ -145,25 +156,27 @@ public abstract partial class AbstractPackagesPage : UserControl,
             _ = ShowDetailsForPackage(SelectedItem);
         };
 
-        // Native DataGrid column sorting. The default SortMemberPath path resolves the property by
-        // reflection, which full-trim NativeAOT release builds strip away — so CanUserSort reports
-        // false and header clicks are silently dropped (issue #5103). A strongly-typed
-        // CustomSortComparer plus an explicit CanUserSort keeps Avalonia's built-in sort AOT-safe.
+        // The default SortMemberPath path resolves the property by reflection, which full-trim
+        // NativeAOT release builds strip away — so CanUserSort reports false and header clicks are
+        // silently dropped (issue #5103). CanUserSort is therefore set explicitly.
         foreach (var col in PackageList.Columns)
         {
-            ObservablePackageCollection.Sorter? sorter = (col.Tag as string) switch
-            {
-                "Name" => ObservablePackageCollection.Sorter.Name,
-                "Id" => ObservablePackageCollection.Sorter.Id,
-                "Version" => ObservablePackageCollection.Sorter.Version,
-                "NewVersion" => ObservablePackageCollection.Sorter.NewVersion,
-                "Source" => ObservablePackageCollection.Sorter.Source,
-                _ => null,
-            };
-            if (sorter is null) continue;
-            col.CanUserSort = true;
-            col.CustomSortComparer = ObservablePackageCollection.GetColumnComparer(sorter.Value);
+            if (PackagesPageViewModel.SortIndexForColumn(col.Tag as string) is not null)
+                col.CanUserSort = true;
         }
+        PackageList.Sorting += (_, e) =>
+        {
+            e.Handled = true;
+            if (PackagesPageViewModel.SortIndexForColumn(e.Column.Tag as string) is { } index)
+                ViewModel.ToggleSort(index);
+        };
+        PackageList.AttachedToVisualTree += (_, _) => UpdateSortArrows();
+        PackageList.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == DataGrid.ItemsSourceProperty) UpdateSortArrows();
+        };
+        UpdateSortArrows();
+        PackageListColumnLayout.TrackShownColumns(PackageList);
         ApplyColumnSizing();
         AttachedToVisualTree += (_, _) =>
         {
@@ -556,8 +569,62 @@ public abstract partial class AbstractPackagesPage : UserControl,
         OrderBySource_Menu.Icon = Check(ViewModel.SortFieldIndex == 4);
         OrderByDownloadSize_Menu.Icon = Check(ViewModel.SortFieldIndex == 5);
         OrderByReleaseDate_Menu.Icon = Check(ViewModel.SortFieldIndex == 6);
+        OrderByInstallerHost_Menu.Icon = Check(ViewModel.SortFieldIndex == 7);
+        OrderByPrice_Menu.Icon = Check(ViewModel.SortFieldIndex == 8);
         OrderByAscending_Menu.Icon = Check(ViewModel.SortAscending);
         OrderByDescending_Menu.Icon = Check(!ViewModel.SortAscending);
+    }
+
+    private object? _selectedItemBeforeRebuild;
+    private List<object>? _selectedItemsBeforeRebuild;
+
+    private void SaveListSelection()
+    {
+        _selectedItemBeforeRebuild = PackageList.SelectedItem;
+        _selectedItemsBeforeRebuild = PackageList.SelectedItems.Cast<object>().ToList();
+    }
+
+    private void RestoreListSelection()
+    {
+        object? primary = _selectedItemBeforeRebuild;
+        List<object>? items = _selectedItemsBeforeRebuild;
+        _selectedItemBeforeRebuild = null;
+        _selectedItemsBeforeRebuild = null;
+        if (primary is null || items is null) return;
+
+        var present = new HashSet<object>(ViewModel.FilteredPackages, ReferenceEqualityComparer.Instance);
+        if (present.Contains(primary)) PackageList.SelectedItem = primary;
+        foreach (object item in items)
+        {
+            if (!ReferenceEquals(item, primary) && present.Contains(item))
+                PackageList.SelectedItems.Add(item);
+        }
+    }
+
+    private void UpdateSortArrows()
+    {
+        var view = PackageList.CollectionView;
+        if (view is null) return;
+        bool ascending = ViewModel.SortAscending;
+        var direction = ascending ? ListSortDirection.Ascending : ListSortDirection.Descending;
+        int sortIndex = ViewModel.SortFieldIndex;
+        using (view.DeferRefresh())
+        {
+            view.SortDescriptions.Clear();
+            foreach (var col in PackageList.Columns)
+            {
+                if (PackagesPageViewModel.SortIndexForColumn(col.Tag as string) != sortIndex)
+                {
+                    col.CustomSortComparer = null;
+                    continue;
+                }
+
+                var comparer = ObservablePackageCollection.GetColumnComparer(
+                    PackagesPageViewModel.SorterForIndex(sortIndex), ascending);
+                col.CustomSortComparer = comparer;
+                view.SortDescriptions.Add(DataGridSortDescription.FromComparer(comparer, direction));
+            }
+        }
     }
 
     // ─── IKeyboardShortcutListener ────────────────────────────────────────────
@@ -673,6 +740,8 @@ public abstract partial class AbstractPackagesPage : UserControl,
             items.Add(ColumnMenuItem(CoreTools.Translate("Download size"), PackagesPageViewModel.DownloadSizeColumn, vm.DownloadSizeColumnVisible));
             items.Add(ColumnMenuItem(CoreTools.Translate("Release date"), PackagesPageViewModel.ReleaseDateColumn, vm.ReleaseDateColumnVisible));
         }
+        if (vm.PriceColumnAvailable)
+            items.Add(ColumnMenuItem(CoreTools.Translate("Price"), PackagesPageViewModel.PriceColumn, vm.PriceColumnVisible));
 
         var shown = items.OfType<MenuItem>().Where(item => item.IsChecked).ToList();
         if (shown.Count == 1) shown[0].IsEnabled = false;
@@ -1012,14 +1081,14 @@ public abstract partial class AbstractPackagesPage : UserControl,
             return;
         }
 
-        var file = await win.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        var file = await NativePickerTracker.Track(win.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
             SuggestedFileName = CoreTools.MakeValidFileName(vm.PageTitle) + ".csv",
             FileTypeChoices =
             [
                 new FilePickerFileType(CoreTools.Translate("CSV file")) { Patterns = ["*.csv"] },
             ],
-        });
+        }));
 
         var path = file?.TryGetLocalPath();
         if (path is null) return;

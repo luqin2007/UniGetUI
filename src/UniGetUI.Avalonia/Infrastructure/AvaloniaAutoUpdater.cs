@@ -141,8 +141,29 @@ internal static partial class AvaloniaAutoUpdater
         "last-update-attempt.log"
     );
 
+    // The update loop starts before the main window runs CheckForOrphanedUpdateAttempt, so the
+    // previous attempt is captured before this run's first reset can overwrite it.
+    private static readonly PreviousUpdateAttempt _previousAttempt = new(
+        _updateLogPath,
+        Path.Combine(AppPaths.ScratchDirectory, "previous-update-attempt.log")
+    );
+
+    private static UpdateAttemptSnapshot? CapturePreviousAttempt()
+    {
+        try
+        {
+            return _previousAttempt.Capture();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Could not keep the previous update attempt's log: {ex.Message}");
+            return null;
+        }
+    }
+
     private static void ResetUpdateLog(bool manualCheck, bool autoLaunch)
     {
+        CapturePreviousAttempt();
         lock (_updateLogLock)
         {
             _updateLogBuilder = new StringBuilder()
@@ -225,29 +246,19 @@ internal static partial class AvaloniaAutoUpdater
         try
         {
             if (IsDefaultDevVersion(CoreData.VersionName)) return;
-            if (!File.Exists(_updateLogPath)) return;
+            if (CapturePreviousAttempt() is not { } previous) return;
 
-            var info = new FileInfo(_updateLogPath);
-            if ((DateTime.Now - info.LastWriteTime).TotalMinutes > 10)
+            if ((DateTime.Now - previous.WrittenAt).TotalMinutes > 10)
                 return;
 
-            string content = File.ReadAllText(_updateLogPath);
+            string content = previous.Content;
             if (content.Contains(AttemptFinishedMarker))
                 return;
 
             if (SelfUpdateSwap.TryGetFailure(content, out string failedBundle))
             {
                 Logger.Warn($"The previous update could not replace {failedBundle}.");
-                try
-                {
-                    File.AppendAllText(
-                        _updateLogPath,
-                        $"{Environment.NewLine}{AttemptFinishedMarker} bundle swap failed (detected on next launch) at {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"Could not mark the failed update attempt as finished: {ex.Message}");
-                }
+                MarkPreviousAttemptFinished("bundle swap failed (detected on next launch)");
 
                 RaiseStatus(
                     CoreTools.Translate("The update could not be applied."),
@@ -255,7 +266,7 @@ internal static partial class AvaloniaAutoUpdater
                     InfoBarSeverity.Error,
                     isClosable: true,
                     actionButtonText: CoreTools.Translate("View log"),
-                    actionButtonAction: OpenUpdateLog);
+                    actionButtonAction: OpenPreviousUpdateLog);
                 return;
             }
 
@@ -279,13 +290,7 @@ internal static partial class AvaloniaAutoUpdater
             if (VersionsMatch(targetVer, currentVer))
             {
                 Logger.Info($"Previous update attempt killed mid-flow but install succeeded (running version {currentVer} matches target {targetVer}). Marking as finished.");
-                try
-                {
-                    File.AppendAllText(
-                        _updateLogPath,
-                        $"{Environment.NewLine}{AttemptFinishedMarker} installer succeeded (detected on next launch — running version is {currentVer}) at {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
-                }
-                catch { /* swallow */ }
+                MarkPreviousAttemptFinished($"installer succeeded (detected on next launch — running version is {currentVer})");
                 return;
             }
 
@@ -297,7 +302,7 @@ internal static partial class AvaloniaAutoUpdater
                 InfoBarSeverity.Warning,
                 isClosable: true,
                 actionButtonText: CoreTools.Translate("View log"),
-                actionButtonAction: OpenUpdateLog);
+                actionButtonAction: OpenPreviousUpdateLog);
         }
         catch (Exception ex)
         {
@@ -341,15 +346,39 @@ internal static partial class AvaloniaAutoUpdater
         AppendToUpdateLog("DEBUG", message);
     }
 
+    // Marks the previous attempt finished so a later launch does not report it again. Once this run
+    // has reset the log, the previous attempt is no longer on disk to report, so nothing is written.
+    private static void MarkPreviousAttemptFinished(string outcome)
+    {
+        lock (_updateLogLock)
+        {
+            if (_updateLogBuilder is not null) return;
+            try
+            {
+                File.AppendAllText(
+                    _updateLogPath,
+                    $"{Environment.NewLine}{AttemptFinishedMarker} {outcome} at {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Could not mark the previous update attempt as finished: {ex.Message}");
+            }
+        }
+    }
+
+    private static void OpenPreviousUpdateLog() =>
+        OpenLogFile(_previousAttempt.CopyWritten ? _previousAttempt.CopyPath : _updateLogPath);
+
     private static void OpenUpdateLog()
     {
         // The buffer is flushed to disk on every append/reset, so the file should
         // already be current. Only fall back to the full session log if no flow
         // has ever run (button shouldn't appear in that case, but be defensive).
-        string pathToOpen = File.Exists(_updateLogPath)
-            ? _updateLogPath
-            : Logger.GetSessionLogPath();
+        OpenLogFile(File.Exists(_updateLogPath) ? _updateLogPath : Logger.GetSessionLogPath());
+    }
 
+    private static void OpenLogFile(string pathToOpen)
+    {
         try
         {
             Process.Start(new ProcessStartInfo
@@ -970,7 +999,7 @@ internal static partial class AvaloniaAutoUpdater
                 }
 
                 LogUpdateInfo("Installing update — launching installer.");
-                await LaunchInstallerAsync(installerPath, installerHash, handoff, installingInBackground);
+                await LaunchInstallerAsync(installerPath, installerHash, versionName, handoff, installingInBackground);
                 if (!installingInBackground)
                     return true;
 
@@ -1059,12 +1088,13 @@ internal static partial class AvaloniaAutoUpdater
     private static async Task LaunchInstallerAsync(
         string installerLocation,
         string installerHash,
+        string versionName,
         TaskCompletionSource handoff,
         bool launchInBackground = false)
     {
         if (OperatingSystem.IsMacOS())
         {
-            await LaunchMacInstallerAsync(installerLocation, installerHash);
+            await LaunchMacInstallerAsync(installerLocation, installerHash, versionName);
             return;
         }
 
@@ -1190,7 +1220,7 @@ internal static partial class AvaloniaAutoUpdater
     }
 
     [SupportedOSPlatform("macos")]
-    private static async Task LaunchMacInstallerAsync(string installerLocation, string installerHash)
+    private static async Task LaunchMacInstallerAsync(string installerLocation, string installerHash, string expectedVersion)
     {
         LogUpdateInfo($"Applying macOS update from archive: {installerLocation}");
 
@@ -1226,13 +1256,9 @@ internal static partial class AvaloniaAutoUpdater
             return;
         }
 
-        // Locate the UniGetUI.app bundle inside the extracted archive.
-        string topLevelApp = Path.Join(stagingDir, "UniGetUI.app");
-        string? newApp = Directory.Exists(topLevelApp)
-            ? topLevelApp
-            : Directory.EnumerateDirectories(stagingDir, "UniGetUI.app", SearchOption.AllDirectories).FirstOrDefault();
-
-        if (newApp is null || !Directory.Exists(newApp))
+        // Only the top-level bundle counts: the elevated swap re-extracts the archive and must pick the same one.
+        string newApp = Path.Join(stagingDir, "UniGetUI.app");
+        if (!Directory.Exists(newApp) || new DirectoryInfo(newApp).LinkTarget is not null)
         {
             LogUpdateError($"Could not find UniGetUI.app inside the extracted archive at {stagingDir}.");
             RaiseStatus(
@@ -1247,7 +1273,7 @@ internal static partial class AvaloniaAutoUpdater
         }
 
         // Verify the embedded app is signed by Devolutions before trusting it.
-        if (!VerifyMacAppSignature(newApp))
+        if (!await Task.Run(() => VerifyMacAppSignature(newApp)))
         {
             LogUpdateError("The extracted app failed signature validation. Aborting update.");
             RaiseStatus(
@@ -1258,6 +1284,22 @@ internal static partial class AvaloniaAutoUpdater
                 actionButtonText: CoreTools.Translate("View log"),
                 actionButtonAction: OpenUpdateLog);
             MarkAttemptFinished("extracted app signature invalid");
+            return;
+        }
+
+        // A genuine but older release would otherwise pass: the bundle must be the release that was offered.
+        string? bundleVersion = await Task.Run(() => MacAppSignature.ReadShortVersion(newApp));
+        if (!AutoUpdaterHelpers.BundleVersionMatchesRelease(bundleVersion, expectedVersion))
+        {
+            LogUpdateError($"The extracted app is version {bundleVersion ?? "(unknown)"}, not {expectedVersion}. Aborting update.");
+            RaiseStatus(
+                CoreTools.Translate("The installer authenticity could not be verified."),
+                CoreTools.Translate("The update process has been aborted."),
+                InfoBarSeverity.Error,
+                isClosable: true,
+                actionButtonText: CoreTools.Translate("View log"),
+                actionButtonAction: OpenUpdateLog);
+            MarkAttemptFinished("extracted app version mismatch");
             return;
         }
 
@@ -1338,7 +1380,8 @@ internal static partial class AvaloniaAutoUpdater
             CoreTools.QuoteForPosixShell(target),
             CoreTools.QuoteForPosixShell(archive),
             CoreTools.QuoteForPosixShell(expectedHash.ToLowerInvariant()),
-            pid);
+            pid,
+            CoreTools.QuoteForPosixShell(MacAppSignature.Requirement(DEVOLUTIONS_MAC_DEVELOPER_IDS)));
 
         bool swapped;
         // Keeps a Quit from exiting on its handoff timeout while the user still has the prompt open.
@@ -1623,7 +1666,7 @@ internal static partial class AvaloniaAutoUpdater
 
     // True when the running process looks like a development build rather than an
     // installed copy that should replace itself in place.
-    private static bool LooksLikeDevBuild(string exeName, string installDir)
+    internal static bool LooksLikeDevBuild(string exeName, string installDir)
     {
         if (exeName.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -2009,84 +2052,14 @@ internal static partial class AvaloniaAutoUpdater
     [SupportedOSPlatform("macos")]
     private static bool VerifyMacAppSignature(string appBundlePath)
     {
-        if (DEVOLUTIONS_MAC_DEVELOPER_IDS.Length == 0)
+        if (MacAppSignature.Verify(appBundlePath, MacAppSignature.Requirement(DEVOLUTIONS_MAC_DEVELOPER_IDS), out string problem))
         {
-            LogUpdateWarn(
-                "No Devolutions macOS Developer Team IDs configured — skipping .app signature validation."
-            );
+            LogUpdateDebug("Extracted app is signed by a trusted Developer Team ID.");
             return true;
         }
 
-        // IMPORTANT: `codesign --verify` (with or without --deep/--strict) cannot be used
-        // as a gate here. The published self-contained .NET bundle contains nested managed
-        // assemblies that are not individually code-signed, so --verify reports "code
-        // object is not signed at all" even for a perfectly legitimate, Developer-ID-signed
-        // bundle (and `spctl` likewise rejects it). Integrity and authenticity are already
-        // guaranteed by the SHA256 hash, which is checked against productinfo.json fetched
-        // over HTTPS from a trusted host. Here we additionally read the bundle's Team
-        // Identifier as a best-effort signer check: a *mismatch* is treated as tampering
-        // and blocks the update; an absent/unreadable signature only warns and defers to
-        // the verified download hash.
-        try
-        {
-            using Process info = new()
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "/usr/bin/codesign",
-                    ArgumentList = { "-dv", "--verbose=4", appBundlePath },
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
-                },
-            };
-            info.Start();
-            // codesign prints the signing metadata to stderr, but read both streams
-            // concurrently so a full pipe on one stream can never deadlock the updater.
-            Task<string> stderrTask = info.StandardError.ReadToEndAsync();
-            Task<string> stdoutTask = info.StandardOutput.ReadToEndAsync();
-            info.WaitForExit();
-            string metadata = stderrTask.GetAwaiter().GetResult() + stdoutTask.GetAwaiter().GetResult();
-
-            if (info.ExitCode != 0)
-            {
-                LogUpdateWarn("Could not read the extracted app's code signature; relying on the verified download hash.");
-                return true;
-            }
-
-            string? teamId = null;
-            foreach (string rawLine in metadata.Split('\n'))
-            {
-                string line = rawLine.Trim();
-                if (line.StartsWith("TeamIdentifier=", StringComparison.OrdinalIgnoreCase))
-                {
-                    teamId = line["TeamIdentifier=".Length..].Trim();
-                    break;
-                }
-            }
-
-            if (string.IsNullOrEmpty(teamId) || teamId.Equals("not set", StringComparison.OrdinalIgnoreCase))
-            {
-                LogUpdateWarn("Extracted app has no Team Identifier; relying on the verified download hash.");
-                return true;
-            }
-
-            if (DEVOLUTIONS_MAC_DEVELOPER_IDS.Contains(teamId, StringComparer.OrdinalIgnoreCase))
-            {
-                LogUpdateDebug($"Extracted app is signed by trusted Developer Team ID {teamId}.");
-                return true;
-            }
-
-            LogUpdateWarn($"Extracted app is signed by an untrusted Team Identifier '{teamId}'. Aborting update.");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            LogUpdateWarn("Could not validate the extracted app signature via codesign; relying on the verified download hash.");
-            LogUpdateWarn(ex);
-            return true;
-        }
+        LogUpdateWarn($"Extracted app failed signature validation: {problem}");
+        return false;
     }
 
     // ------------------------------------------------------------------ download

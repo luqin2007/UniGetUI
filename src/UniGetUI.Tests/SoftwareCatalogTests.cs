@@ -478,6 +478,7 @@ public sealed class SoftwareCatalogTests : IDisposable
         Assert.False(Entry.Matches("Anthropic.Claude.Other", "winget", "winget"));
     }
 
+#if WINDOWS // The Chocolatey manager is only built for Windows.
     [Theory]
     [InlineData("Chocolatey")]
     [InlineData("chocolatey")]
@@ -511,6 +512,7 @@ public sealed class SoftwareCatalogTests : IDisposable
         Assert.False(tile.ShowInstall);
         Assert.False(tile.CanInstall);
     }
+#endif
 
     [Fact]
     public void OtherManagersStillRequireTheInstalledSourceAndManagerToMatch()
@@ -594,6 +596,7 @@ public sealed class SoftwareCatalogTests : IDisposable
         Assert.True(tile.CanInstall);
         Assert.Equal(1, tile.TitleOpacity);
         Assert.Equal("", tile.StatusText);
+        Assert.Null(tile.StatusTip);
         Assert.Null(tile.IconBitmap);
         Assert.False(tile.HasCustomIcon);
     }

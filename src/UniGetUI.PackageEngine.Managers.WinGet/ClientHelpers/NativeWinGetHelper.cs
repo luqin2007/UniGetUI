@@ -185,21 +185,12 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         Logger.Info($"WinGet activation mode selected: {ActivationMode} | Source: {ActivationSource}");
     }
 
-    internal readonly record struct NativeSearchRequest(
-        PackageMatchField Field,
-        bool IsSelector,
-        uint? ResultLimit
-    );
-
-    internal static IReadOnlyList<NativeSearchRequest> GetSearchRequests(string query) =>
-        query.Length == 0
-            ? [new(PackageMatchField.CatalogDefault, true, (uint)SearchLimits.MaxEmptyQueryResultsPerSource)]
-            :
-            [
-                new(PackageMatchField.Name, false, null),
-                new(PackageMatchField.Id, false, null),
-                new(PackageMatchField.Moniker, false, null),
-            ];
+    internal static readonly IReadOnlyList<PackageMatchField> SearchFields =
+    [
+        PackageMatchField.Name,
+        PackageMatchField.Id,
+        PackageMatchField.Moniker,
+    ];
 
     internal readonly record struct NativeSearchMatchId(string CatalogName, string? Id);
 
@@ -299,6 +290,11 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
 
     public IReadOnlyList<Package> FindPackages_UnSafe(string query)
     {
+        if (query.Length == 0)
+        {
+            return _systemCliHelperFactory(Manager).FindPackages_UnSafe(query);
+        }
+
         List<Package> packages = [];
         INativeTaskLogger logger = Manager.TaskLogger.CreateNew(LoggableTaskType.FindPackages);
         Dictionary<
@@ -321,29 +317,17 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             ConnectResult result = CatalogReference.Connect();
             if (result.Status == ConnectResultStatus.Ok)
             {
-                foreach (NativeSearchRequest request in GetSearchRequests(query))
+                foreach (PackageMatchField field in SearchFields)
                 {
                     FindPackagesOptions PackageFilters = Factory.CreateFindPackagesOptions();
 
                     logger.Log("Generating filters...");
                     // Name filter
                     PackageMatchFilter FilterName = Factory.CreatePackageMatchFilter();
-                    FilterName.Field = request.Field;
+                    FilterName.Field = field;
                     FilterName.Value = query;
                     FilterName.Option = PackageFieldMatchOption.ContainsCaseInsensitive;
-                    if (request.IsSelector)
-                    {
-                        PackageFilters.Selectors.Add(FilterName);
-                    }
-                    else
-                    {
-                        PackageFilters.Filters.Add(FilterName);
-                    }
-
-                    if (request.ResultLimit is { } limit)
-                    {
-                        PackageFilters.ResultLimit = limit;
-                    }
+                    PackageFilters.Filters.Add(FilterName);
 
                     try
                     {
@@ -354,7 +338,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
                         task.Start();
 
                         // Add task to list
-                        FindPackageTasks.Add((CatalogReference, request.Field), task);
+                        FindPackageTasks.Add((CatalogReference, field), task);
                     }
                     catch (Exception e)
                     {
@@ -450,7 +434,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
                 Manager,
                 new OverridenInstallationOptions()
             );
-            NativePackageHandler.AddPackage(UniGetUIPackage, match.Package);
+            NativePackageHandler.AddSearchResult(UniGetUIPackage, match.Package);
             packages.Add(UniGetUIPackage);
         }
 
@@ -484,7 +468,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
                 {
                     if (
                         Manager.GetLauncherGameSource(nativePackage.InstalledVersion?.Id) is null
-                        && TryGetReinstallOnlyUpdate(nativePackage) is { } newest
+                        && TryGetReinstallOnlyUpdate(nativePackage, logger) is { } newest
                     )
                     {
                         reinstallCandidates.Add((nativePackage, newest));
@@ -627,6 +611,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             Logger.Debug(
                 $"Could not read the installed entry of {DescribePackage(nativePackage)}: {ex.Message}"
             );
+            PackageListingScope.ReportIncomplete(ex);
             return null;
         }
     }
@@ -685,7 +670,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         return null;
     }
 
-    private PackageVersionInfo? TryGetReinstallOnlyUpdate(CatalogPackage nativePackage)
+    private PackageVersionInfo? TryGetReinstallOnlyUpdate(CatalogPackage nativePackage, INativeTaskLogger logger)
     {
         try
         {
@@ -712,13 +697,60 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             if (newest?.PackageCatalog?.Info is null)
                 return null;
 
-            return newest.GetApplicableInstaller(Factory.CreateInstallOptions()) is null ? null : newest;
+            if (!IsSamePackage(nativePackage.Id, newest.Id))
+            {
+                logger.Log(
+                    $"Not listing {DescribePackage(nativePackage)} as an update that needs a reinstall: its newest version {newest.Version} "
+                        + $"belongs to {newest.Id} on {newest.PackageCatalog.Info.Name}, not to {nativePackage.Id}"
+                );
+                return null;
+            }
+
+            PackageInstallerInfo? installer = newest.GetApplicableInstaller(Factory.CreateInstallOptions());
+            if (installer is null)
+                return null;
+
+            if (
+                UpgradesInstalledProduct(
+                    new InstalledProduct(
+                        NativeWinGetCollection.Copy(installed.ProductCodes),
+                        () => ReadInstalledScope(installed)
+                    ),
+                    new NewestProduct(NativeWinGetCollection.Copy(newest.ProductCodes), installer.Scope)
+                )
+            )
+            {
+                logger.Log(
+                    $"Not listing {DescribePackage(nativePackage)} as an update that needs a reinstall: its newest version {newest.Version} "
+                        + "installs the same Windows Installer product in the same scope, so uninstalling it first is not needed"
+                );
+                return null;
+            }
+
+            IReadOnlyList<string> installedCodes = NativeWinGetCollection.Copy(installed.ProductCodes);
+            if (
+                !AnyVersionDeclaresInstalledProduct(
+                    installedCodes,
+                    ReadCatalogProductCodes(nativePackage, availableVersions, newest)
+                )
+            )
+            {
+                logger.Log(
+                    $"Not listing {DescribePackage(nativePackage)} as an update that needs a reinstall: no version of {nativePackage.Id} "
+                        + $"on {newest.PackageCatalog.Info.Name} declares the installed product ({FormatProductCodes(installedCodes)}), "
+                        + "so it cannot be confirmed to replace the installed app"
+                );
+                return null;
+            }
+
+            return newest;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!PackageListingScope.IsListingOnly)
         {
             Logger.Debug(
                 $"Could not check whether {DescribePackage(nativePackage)} has an update that needs a reinstall: {ex.Message}"
             );
+            PackageListingScope.ReportIncomplete(ex);
             return null;
         }
     }
@@ -734,6 +766,133 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             yield return productCode;
         foreach (string familyName in NativeWinGetCollection.Copy(installed.PackageFamilyNames))
             yield return familyName;
+    }
+
+    internal static bool IsSamePackage(string? listedId, string? newestId) =>
+        !string.IsNullOrWhiteSpace(listedId)
+        && string.Equals(listedId, newestId, StringComparison.OrdinalIgnoreCase);
+
+    internal sealed record InstalledProduct(IReadOnlyList<string> ProductCodes, Func<string?> ReadScope);
+
+    internal sealed record NewestProduct(IReadOnlyList<string> ProductCodes, PackageInstallerScope Scope);
+
+    internal static bool UpgradesInstalledProduct(InstalledProduct installed, NewestProduct newest)
+    {
+        string[] newestCodes = [.. newest.ProductCodes.Where(code => !string.IsNullOrWhiteSpace(code))];
+        if (
+            newestCodes.Length == 0
+            || !newestCodes.All(code => installed.ProductCodes.Contains(code, StringComparer.OrdinalIgnoreCase))
+        )
+            return false;
+
+        string? expectedScope = newest.Scope switch
+        {
+            PackageInstallerScope.User => "User",
+            PackageInstallerScope.System => "System",
+            _ => null,
+        };
+        return expectedScope is not null
+            && string.Equals(installed.ReadScope(), expectedScope, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool AnyVersionDeclaresInstalledProduct(
+        IReadOnlyList<string> installedCodes,
+        IEnumerable<IReadOnlyList<string>> catalogVersionCodes
+    )
+    {
+        string[] codes = [.. installedCodes.Where(code => !string.IsNullOrWhiteSpace(code))];
+        if (codes.Length == 0)
+            return false;
+
+        return catalogVersionCodes.Any(versionCodes =>
+            versionCodes.Any(code => codes.Contains(code, StringComparer.OrdinalIgnoreCase))
+        );
+    }
+
+    internal readonly record struct CatalogVersionKey(string? CatalogId, string? Version, string? Channel);
+
+    internal sealed record CatalogVersionProduct(
+        string? CatalogId,
+        string? PackageId,
+        string? Version,
+        string? Channel,
+        IReadOnlyList<string> ProductCodes
+    );
+
+    internal static IEnumerable<IReadOnlyList<string>> ProductCodesOfReplacement(
+        CatalogVersionProduct newest,
+        int versionCount,
+        Func<int, CatalogVersionKey> readKey,
+        Func<int, CatalogVersionProduct?> readVersion
+    )
+    {
+        yield return newest.ProductCodes;
+        if (string.IsNullOrWhiteSpace(newest.CatalogId))
+            yield break;
+
+        for (int i = 0; i < versionCount; i++)
+        {
+            CatalogVersionKey key = readKey(i);
+            if (
+                !SameText(key.CatalogId, newest.CatalogId)
+                || (SameText(key.Version, newest.Version) && SameText(key.Channel, newest.Channel))
+            )
+                continue;
+
+            if (
+                readVersion(i) is { } version
+                && SameText(version.CatalogId, newest.CatalogId)
+                && IsSamePackage(newest.PackageId, version.PackageId)
+            )
+                yield return version.ProductCodes;
+        }
+    }
+
+    private static bool SameText(string? a, string? b) =>
+        string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<IReadOnlyList<string>> ReadCatalogProductCodes(
+        CatalogPackage nativePackage,
+        IReadOnlyList<PackageVersionId> availableVersions,
+        PackageVersionInfo newest
+    ) =>
+        ProductCodesOfReplacement(
+            ToCatalogVersionProduct(newest),
+            availableVersions.Count,
+            i => new CatalogVersionKey(
+                availableVersions[i].PackageCatalogId,
+                availableVersions[i].Version,
+                availableVersions[i].Channel
+            ),
+            i =>
+                nativePackage.GetPackageVersionInfo(availableVersions[i]) is { } version
+                    ? ToCatalogVersionProduct(version)
+                    : null
+        );
+
+    private static CatalogVersionProduct ToCatalogVersionProduct(PackageVersionInfo version) =>
+        new(
+            version.PackageCatalog?.Info?.Id,
+            version.Id,
+            version.Version,
+            version.Channel,
+            NativeWinGetCollection.Copy(version.ProductCodes)
+        );
+
+    private static string FormatProductCodes(IReadOnlyList<string> codes) =>
+        codes.Count == 0 ? "no product code" : string.Join(", ", codes);
+
+    private static string? ReadInstalledScope(PackageVersionInfo installed)
+    {
+        try
+        {
+            return installed.GetMetadata(PackageVersionMetadataField.InstalledScope);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug($"Could not read the installed scope of {installed.Id}: {ex.Message}");
+            return null;
+        }
     }
 
     internal static bool IsNewerVersion(IPackageManager manager, string? installedVersion, string? newestVersion) =>
@@ -864,6 +1023,10 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
                 logger.Log(
                     $"Found package {nativePackage.Name} {id} on source {source.Name}"
                 );
+                var installedEntry = WinGetInstalledEntry.FromLocalId(
+                    localIdentifier,
+                    ReadMsixFamilyNames(localIdentifier, nativePackage.InstalledVersion)
+                );
                 var UniGetUIPackage = new Package(
                     nativePackage.Name,
                     id,
@@ -875,6 +1038,8 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
                     InstalledVersionIsUnverified = WinGetPkgOperationHelper.IsUnknownVersion(
                         reportedVersion
                     ),
+                    InstalledEntry = installedEntry,
+                    InstallLocation = WinGetInstalledEntry.ReadInstallLocation(installedEntry),
                 };
                 NativePackageHandler.AddPackage(UniGetUIPackage, nativePackage);
                 NativePackageHandler.AddLocalIdentifier(
@@ -892,6 +1057,28 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         return packages;
     }
 
+    private static IReadOnlyList<string>? ReadMsixFamilyNames(string? localIdentifier, PackageVersionInfo installed) =>
+        ReadMsixFamilyNames(localIdentifier, () => NativeWinGetCollection.Copy(installed.PackageFamilyNames));
+
+    /// <summary>
+    /// The family names WinGet reports, asked of its COM server only for an <c>MSIX\</c> identifier,
+    /// the only kind that uses them. A failed read loses that cross-check, not the row.
+    /// </summary>
+    internal static IReadOnlyList<string>? ReadMsixFamilyNames(string? localIdentifier, Func<IReadOnlyList<string>> read)
+    {
+        if (localIdentifier?.StartsWith(@"MSIX\", StringComparison.OrdinalIgnoreCase) != true)
+            return null;
+        try
+        {
+            return read();
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug($"Could not read the package family names of {localIdentifier}: {ex.Message}");
+            return null;
+        }
+    }
+
     private IReadOnlyList<CatalogPackage> GetCachedLocalWinGetPackages(int? cacheSeconds = null)
     {
         (long, long) generations = (
@@ -899,23 +1086,71 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             Manager.InstalledPackagesGeneration
         );
 
-        return cacheSeconds is null
-            ? TaskRecycler<IReadOnlyList<CatalogPackage>>.RunOrAttach(
-                EnumerateLocalWinGetPackages,
-                generations
-            )
-            : TaskRecycler<IReadOnlyList<CatalogPackage>>.RunOrAttach(
-                EnumerateLocalWinGetPackages,
-                generations,
-                cacheSeconds.Value
-            );
+        LocalPackageSnapshot snapshot;
+        try
+        {
+            // Remote scans must see changes made outside this process before the UI cache expires.
+            if (PackageListingScope.IsListingOnly)
+            {
+                snapshot = EnumerateLocalWinGetPackages(generations);
+            }
+            else
+            {
+                snapshot = cacheSeconds is null
+                    ? TaskRecycler<LocalPackageSnapshot>.RunOrAttach(
+                        EnumerateLocalWinGetPackages,
+                        generations
+                    )
+                    : TaskRecycler<LocalPackageSnapshot>.RunOrAttach(
+                        EnumerateLocalWinGetPackages,
+                        generations,
+                        cacheSeconds.Value
+                    );
+            }
+        }
+        catch (LocalPackageEnumerationException ex)
+        {
+            foreach (var failure in ex.Failures)
+                PackageListingScope.ReportIncomplete(failure);
+            ex.Error.Throw();
+            throw;
+        }
+
+        foreach (var failure in snapshot.Failures)
+            PackageListingScope.ReportIncomplete(failure);
+        return snapshot.Packages;
     }
 
-    private IReadOnlyList<CatalogPackage> EnumerateLocalWinGetPackages((long, long) generations)
+    private sealed record LocalPackageSnapshot(
+        IReadOnlyList<CatalogPackage> Packages,
+        IReadOnlyList<Exception> Failures
+    );
+
+    private sealed class LocalPackageEnumerationException(
+        Exception error,
+        IReadOnlyList<Exception> failures
+    ) : Exception("WinGet local package enumeration failed after omitting catalogs.", error)
     {
-        return _localPackagesProvider is not null
-            ? _localPackagesProvider()
-            : GetLocalWinGetPackages();
+        public ExceptionDispatchInfo Error { get; } = ExceptionDispatchInfo.Capture(error);
+        public IReadOnlyList<Exception> Failures { get; } = failures;
+    }
+
+    private LocalPackageSnapshot EnumerateLocalWinGetPackages((long, long) generations)
+    {
+        List<Exception> failures = [];
+        try
+        {
+            // Cache completeness with the rows, not with the first caller's tracking callback.
+            using var tracking = PackageListingScope.TrackFailures(failures.Add);
+            var packages = _localPackagesProvider is not null
+                ? _localPackagesProvider()
+                : GetLocalWinGetPackages();
+            return new(packages, [.. failures]);
+        }
+        catch (Exception ex) when (failures.Count > 0)
+        {
+            throw new LocalPackageEnumerationException(ex, [.. failures]);
+        }
     }
 
     private IReadOnlyList<Package> GetAvailableUpdatesFromSystemCli(Exception ex)
@@ -978,6 +1213,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         Logger.Warn(
             $"Skipping WinGet package while {operation}: {packageDescription}. {ex.GetType().Name}: {ex.Message}"
         );
+        PackageListingScope.ReportIncomplete(ex);
     }
 
     private static string DescribePackage(CatalogPackage nativePackage)
@@ -1018,36 +1254,29 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             logger.Log("OtherTask: GetWinGetLocalPackages");
             InvalidateInstalledIndexCache(logger);
             var availableCatalogs = GetReachableLocalCatalogReferences(logger);
-            PackageCatalogReference installedSearchCatalogRef = CreateLocalCompositeCatalog(
+            FindPackagesResult TaskResult = FindWithFallbacks(
                 availableCatalogs,
-                logger
+                IsOnlineOnlyCatalog,
+                catalogs => FindInstalledPackages(catalogs, logger),
+                static result => result.Status == FindPackagesResultStatus.Ok,
+                (failed, nextAttempt) =>
+                {
+                    string message =
+                        $"WinGet could not search its catalogs for installed packages ({DescribeFailure(failed)}); "
+                        + $"listing them again {nextAttempt}";
+                    logger.Error(message);
+                    Logger.Warn(message);
+                }
             );
 
-            var ConnectResult = installedSearchCatalogRef.Connect();
-            if (ConnectResult.Status != ConnectResultStatus.Ok)
+            if (TaskResult.Status != FindPackagesResultStatus.Ok)
             {
-                logger.Error("Failed to connect to installedSearchCatalogRef. Aborting.");
+                logger.Error($"WinGet could not list installed packages: {DescribeFailure(TaskResult)}");
                 logger.Close(1);
-                throw new InvalidOperationException("WinGet: Failed to connect to composite catalog.");
-            }
-
-            FindPackagesOptions findPackagesOptions = Factory.CreateFindPackagesOptions();
-            PackageMatchFilter filter = Factory.CreatePackageMatchFilter();
-            filter.Field = PackageMatchField.Id;
-            filter.Option = PackageFieldMatchOption.StartsWithCaseInsensitive;
-            filter.Value = "";
-            findPackagesOptions.Filters.Add(filter);
-
-            FindPackagesResult TaskResult;
-            try
-            {
-                TaskResult = ConnectResult.PackageCatalog.FindPackages(findPackagesOptions);
-            }
-            catch (Exception ex)
-            {
-                logger.Error($"FindPackages native call failed: {ex.GetType().Name}: {ex.Message}");
-                logger.Close(1);
-                throw new InvalidOperationException("WinGet: Failed to connect to composite catalog.", ex);
+                throw new InvalidOperationException(
+                    $"WinGet could not list installed packages: {DescribeFailure(TaskResult)}",
+                    TaskResult.ExtendedErrorCode
+                );
             }
 
             List<CatalogPackage> foundPackages = [];
@@ -1064,6 +1293,104 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             Interlocked.Decrement(ref _activeLocalPackageQueries);
         }
     }
+
+    private FindPackagesResult FindInstalledPackages(
+        IReadOnlyList<PackageCatalogReference> catalogs,
+        INativeTaskLogger logger
+    )
+    {
+        PackageCatalogReference installedSearchCatalogRef =
+            catalogs.Count > 0
+                ? CreateLocalCompositeCatalog(catalogs, logger)
+                : WinGetManager.GetLocalPackageCatalog(LocalPackageCatalog.InstalledPackages);
+
+        var ConnectResult = installedSearchCatalogRef.Connect();
+        if (ConnectResult.Status != ConnectResultStatus.Ok)
+        {
+            logger.Error("Failed to connect to installedSearchCatalogRef. Aborting.");
+            logger.Close(1);
+            throw new InvalidOperationException("WinGet: Failed to connect to composite catalog.");
+        }
+
+        FindPackagesOptions findPackagesOptions = Factory.CreateFindPackagesOptions();
+        PackageMatchFilter filter = Factory.CreatePackageMatchFilter();
+        filter.Field = PackageMatchField.Id;
+        filter.Option = PackageFieldMatchOption.StartsWithCaseInsensitive;
+        filter.Value = "";
+        findPackagesOptions.Filters.Add(filter);
+
+        try
+        {
+            return ConnectResult.PackageCatalog.FindPackages(findPackagesOptions);
+        }
+        catch (Exception ex)
+        {
+            logger.Error($"FindPackages native call failed: {ex.GetType().Name}: {ex.Message}");
+            logger.Close(1);
+            throw new InvalidOperationException("WinGet: Failed to connect to composite catalog.", ex);
+        }
+    }
+
+    internal static TResult FindWithFallbacks<TCatalog, TResult>(
+        IReadOnlyList<TCatalog> catalogs,
+        Func<TCatalog, bool> isOnlineOnly,
+        Func<IReadOnlyList<TCatalog>, TResult> find,
+        Func<TResult, bool> succeeded,
+        Action<TResult, string>? onRetry = null
+    )
+    {
+        TResult result = find(catalogs);
+        if (succeeded(result))
+            return result;
+
+        TCatalog[] offlineCatalogs = [.. catalogs.Where(catalog => !isOnlineOnly(catalog))];
+        if (offlineCatalogs.Length < catalogs.Count)
+        {
+            onRetry?.Invoke(
+                result,
+                offlineCatalogs.Length > 0
+                    ? "without its online-only catalogs"
+                    : "from the installed-packages catalog alone"
+            );
+            PackageListingScope.ReportIncomplete(new InvalidOperationException(
+                "WinGet local package enumeration omitted online-only catalogs after a failed search."
+            ));
+            result = find(offlineCatalogs);
+            if (succeeded(result))
+                return result;
+        }
+
+        if (offlineCatalogs.Length > 0)
+        {
+            onRetry?.Invoke(result, "from the installed-packages catalog alone");
+            PackageListingScope.ReportIncomplete(new InvalidOperationException(
+                "WinGet local package enumeration omitted its source catalogs after a failed search."
+            ));
+            result = find([]);
+        }
+
+        return result;
+    }
+
+    internal static bool IsOnlineOnlyCatalog(PackageCatalogReference catalog)
+    {
+        try
+        {
+            return IsOnlineOnlyCatalogType(catalog.Info.Type);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsOnlineOnlyCatalogType(string? type) =>
+        string.Equals(type, "Microsoft.Rest", StringComparison.OrdinalIgnoreCase);
+
+    private static string DescribeFailure(FindPackagesResult result) =>
+        result.ExtendedErrorCode is { } error
+            ? $"{result.Status}, 0x{error.HResult:X8}"
+            : result.Status.ToString();
 
     private static void InvalidateInstalledIndexCache(INativeTaskLogger logger)
     {
@@ -1131,6 +1458,10 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
             else
             {
                 onSkipped?.Invoke(catalogName);
+                PackageListingScope.ReportSourceUnavailable(
+                    catalogName,
+                    $"the WinGet source {catalogName} could not be reached"
+                );
             }
         }
 
@@ -1157,6 +1488,23 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         return false;
     }
 
+    private static void DisableBackgroundUpdate(
+        PackageCatalogReference catalogRef,
+        INativeTaskLogger logger
+    )
+    {
+        try
+        {
+            catalogRef.PackageCatalogBackgroundUpdateInterval = TimeSpan.Zero;
+        }
+        catch (Exception ex)
+        {
+            logger.Log(
+                $"Catalog {catalogRef.Info.Name} keeps WinGet's background update: {ex.GetType().Name}: {ex.Message}"
+            );
+        }
+    }
+
     private PackageCatalogReference CreateLocalCompositeCatalog(
         IEnumerable<PackageCatalogReference> catalogs,
         INativeTaskLogger logger
@@ -1167,6 +1515,7 @@ internal sealed class NativeWinGetHelper : IWinGetManagerHelper
         foreach (var catalogRef in catalogs)
         {
             catalogRef.AcceptSourceAgreements = true;
+            DisableBackgroundUpdate(catalogRef, logger);
             logger.Log($"Adding catalog {catalogRef.Info.Name} to composite catalog");
             createCompositePackageCatalogOptions.Catalogs.Add(catalogRef);
         }

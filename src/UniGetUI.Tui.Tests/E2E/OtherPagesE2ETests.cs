@@ -6,9 +6,11 @@ using UniGetUI.Core.Tools.Scheduling;
 using UniGetUI.Interface.Enums;
 using UniGetUI.PackageEngine.Classes.Serializable;
 using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.Operations.History;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
+using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageOperations;
 using UniGetUI.Tui.Infrastructure;
 using UniGetUI.Tui.Views.Dialogs;
@@ -64,6 +66,58 @@ internal sealed class OtherPagesE2ETests : TuiE2ETestBase
         await Type("i");
         await WaitForOperationsToFinishAsync();
         NAssert.That(InstalledVersion("Winget", "Proseware.Archiver"), Is.EqualTo("24.08"));
+    }
+
+    [Test]
+    public async Task Bundles_InstallUsesExplicitScopeWithManagerDefaults()
+    {
+        await ResetAsync(TuiPageIds.Bundles);
+        var manager = TuiEngine.FindManager("Winget")!;
+        var imported = new ImportedPackage(
+            new SerializablePackage
+            {
+                Name = "Proseware Archiver",
+                Id = "Proseware.Archiver",
+                Version = "24.08",
+                InstallationOptions = new InstallOptions
+                {
+                    InstallationScope = PackageScope.Machine,
+                    BundleScopeIsExplicit = true,
+                },
+            },
+            manager,
+            manager.DefaultSource
+        );
+        bool retain = Settings.Get(Settings.K.MaintainSuccessfulInstalls);
+        var defaults = InstallOptionsFactory.LoadForManager(manager);
+        try
+        {
+            Settings.Set(Settings.K.MaintainSuccessfulInstalls, true);
+            InstallOptionsFactory.SaveForManager(
+                new InstallOptions { InstallationScope = PackageScope.User },
+                manager
+            );
+            await (await OnUi(() => TuiBundleService.AddPackagesAsync([imported])));
+            await WaitForTextAsync("Proseware Archiver");
+            await EnterPage();
+            await Type("i");
+            await WaitUntilAsync(
+                () => TuiOperationRegistry.Snapshot().OfType<InstallPackageOperation>()
+                    .Any(op => op.Package.Id == imported.Id),
+                "the bundle install to start"
+            );
+            await WaitForOperationsToFinishAsync();
+            var operation = await OnUi(() => TuiOperationRegistry.Snapshot()
+                .OfType<InstallPackageOperation>().Single(op => op.Package.Id == imported.Id));
+            NAssert.That(operation.Options.InstallationScope, Is.EqualTo(PackageScope.Machine));
+            NAssert.That(operation.Status, Is.EqualTo(OperationStatus.Succeeded));
+        }
+        finally
+        {
+            Settings.Set(Settings.K.MaintainSuccessfulInstalls, retain);
+            InstallOptionsFactory.SaveForManager(defaults, manager);
+            await OnUi(TuiOperationRegistry.Reset);
+        }
     }
 
     [Test]
@@ -228,12 +282,13 @@ internal sealed class OtherPagesE2ETests : TuiE2ETestBase
             await ResetAsync(TuiPageIds.Updates);
             await EnterPage();
             await FilterPackagesAsync("Northwind");
-            await WaitForTextAsync("2 of 13 shown");
+            await WaitForTextAsync("3 of 15 shown");
             await Key(K.Enter, RawModifiers.Control);
             await WaitUntilAsync(() => TuiOperationRegistry.Snapshot().Any(o => o.Status is OperationStatus.InQueue), "a queued operation");
             await WaitForOperationsToFinishAsync();
             NAssert.That(InstalledVersion("Winget", "Northwind.Terminal"), Is.EqualTo("1.20.1"));
             NAssert.That(InstalledVersion("Npm", "northwind-lint"), Is.EqualTo("9.14.0"));
+            NAssert.That(InstalledVersion("Uv", "northwind-watch"), Is.EqualTo("1.5.2"));
         }
         finally
         {
@@ -399,7 +454,7 @@ internal sealed class OtherPagesE2ETests : TuiE2ETestBase
         await EnterPage();
         await Type("litware-fzf");
         await Key(K.Enter);
-        await WaitForTextAsync("litware-fzf");
+        await WaitUntilAsync(() => Window.GetPage<PackageListPage>(TuiPageIds.Discover).VisibleRows.Count == 1, "the search result");
         await Key(K.Down);
         await Type("i");
         await WaitForOperationsToFinishAsync();
@@ -519,7 +574,7 @@ internal sealed class OtherPagesE2ETests : TuiE2ETestBase
         await WaitForDialogAsync("Bundle security report");
         await WaitForTextAsync("Some packages use non-default install settings");
         await Key(K.Escape);
-        await WaitUntilAsync(() => PackageBundlesLoader.Instance.Packages.Count == 16, "the backup to load into the bundle");
+        await WaitUntilAsync(() => PackageBundlesLoader.Instance.Packages.Count == 18, "the backup to load into the bundle");
         await WaitForTextAsync("Package Bundles", "Woodgrove Vault");
 
         await OnUi(TuiCloudBackup.SignOut);
@@ -667,5 +722,56 @@ internal sealed class OtherPagesE2ETests : TuiE2ETestBase
         await WaitForTextAsync("Package details: Woodgrove");
         await Key(K.Escape);
         await WaitUntilAsync(() => !TuiModal.IsOpen, "the details dialog to close");
+    }
+
+    [Test]
+    public async Task About_ListsThirdPartyComponents_AndOpensTheNoticesFile()
+    {
+        string textPath = UniGetUI.Core.Data.ThirdPartyNotices.TextFilePath;
+        string jsonPath = UniGetUI.Core.Data.ThirdPartyNotices.JsonFilePath;
+        bool createdText = !File.Exists(textPath);
+        bool createdJson = !File.Exists(jsonPath);
+        string? previousJson = createdJson ? null : await File.ReadAllTextAsync(jsonPath);
+        if (createdText) await File.WriteAllTextAsync(textPath, "Third-party notices for UniGetUI");
+        await File.WriteAllTextAsync(jsonPath, """
+            {
+              "format": "devolutions-third-party-notices/1",
+              "appName": "UniGetUI",
+              "appVersion": "1.0.0",
+              "components": [
+                { "name": "Contoso.Widgets", "version": "4.5.6", "license": "MIT", "source": "https://example.com/contoso" }
+              ]
+            }
+            """);
+
+        var opened = new List<string>();
+        void Capture(TuiNotification n) { lock (opened) opened.Add(n.Message); }
+        TuiNotifications.NotificationRaised += Capture;
+        try
+        {
+            await ResetAsync(TuiPageIds.Discover);
+            await Key(K.H, RawModifiers.Alt);
+            await RunMenuItemAsync("About");
+            await WaitForDialogAsync("About UniGetUI TUI");
+
+            await WaitUntilAsync(() => Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(Window)
+                    .OfType<Avalonia.Controls.TextBlock>()
+                    .Any(t => t.Text?.StartsWith("Contoso.Widgets 4.5.6: MIT", StringComparison.Ordinal) == true),
+                "the component in the About dialog");
+            await FocusFieldAsync("Open the full notices file", K.Tab, 60);
+            await Key(K.Enter);
+            await WaitUntilAsync(() => { lock (opened) return opened.Any(m => m.Contains(textPath, StringComparison.Ordinal)); },
+                "the notices file to be opened");
+
+            await Key(K.Escape);
+            await WaitForNoDialogAsync();
+        }
+        finally
+        {
+            TuiNotifications.NotificationRaised -= Capture;
+            if (createdText) File.Delete(textPath);
+            if (createdJson) File.Delete(jsonPath);
+            else await File.WriteAllTextAsync(jsonPath, previousJson);
+        }
     }
 }

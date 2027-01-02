@@ -10,6 +10,7 @@ using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -151,10 +152,13 @@ public sealed class XcodeTests : IDisposable
             Assert.DoesNotContain(navList.Items.OfType<ListBoxItem>(), item => Equals(item.Tag, "Xcode"));
 
             sidebar.XcodeEnabled = true;
+            Assert.Equal([PageType.Xcode], sidebar.MorePages);
+            sidebar.PinPageToSidebar(PageType.Xcode);
             Assert.Equal(PageType.Xcode, sidebar.NavigationPages.Last());
             ListBoxItem xcodeItem = Assert.Single(navList.Items.OfType<ListBoxItem>(), item => Equals(item.Tag, "Xcode"));
 
             sidebar.GitRepositoriesEnabled = true;
+            sidebar.PinPageToSidebar(PageType.GitRepositories, sidebar.NavigationPages.Length - 1);
             Assert.Equal([PageType.GitRepositories, PageType.Xcode], sidebar.NavigationPages.TakeLast(2).ToArray());
 
             Panel panel = Assert.IsType<Panel>(xcodeItem.Content);
@@ -6619,6 +6623,24 @@ public sealed class XcodeTests : IDisposable
     });
 
     // ─── The page itself ─────────────────────────────────────────────────────
+
+    [Fact]
+    public Task TheSearchBoxesUseTheSharedStandaloneInputStyle() => _session.Dispatch(() =>
+    {
+        var vm = new XcodeViewModel(new FakeXcodes().Service);
+        try
+        {
+            var view = new XcodePage(vm);
+            TextBox versions = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(),
+                box => box.PlaceholderText == "Search versions");
+            Assert.Contains("search-field-standalone", versions.Classes);
+            Assert.Contains("search-field-standalone", view.FindControl<TextBox>("SimulatorRuntimeSearch")!.Classes);
+        }
+        finally
+        {
+            vm.Stop();
+        }
+    }, CancellationToken.None);
 
     [Theory]
     [InlineData(false)]

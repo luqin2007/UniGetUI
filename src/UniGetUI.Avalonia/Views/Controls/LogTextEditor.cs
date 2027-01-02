@@ -32,6 +32,9 @@ public class LogTextEditor : TextEditor
         Padding = new Thickness(8);
         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        // AvaloniaEdit pads the extent by a viewport by default, so scrolling to the end would leave
+        // only the last line visible at the top, hiding the output above it (such as an error).
+        Options.AllowScrollBelowDocument = false;
 
         TextArea.TextView.LineTransformers.Add(new SeverityColorizer(_lineColors));
         UpdateLinkColor();
@@ -94,7 +97,23 @@ public class LogTextEditor : TextEditor
         Text = string.Empty;
     }
 
-    public void ScrollToBottom() => ScrollToEnd();
+    public void ScrollToBottom()
+    {
+        TextView view = TextArea.TextView;
+        if (Document.LineCount > 0 && view.Bounds.Width > 0 && ViewportHeight > 0)
+        {
+            double measured = 0;
+            for (DocumentLine? line = Document.GetLineByNumber(Document.LineCount);
+                 line is not null && measured < ViewportHeight;
+                 line = line.PreviousLine)
+            {
+                measured += view.GetOrConstructVisualLine(line).Height;
+            }
+            view.InvalidateMeasure();
+            view.UpdateLayout();
+        }
+        ScrollToEnd();
+    }
 
     // True when the view is pinned to the last line; used to keep auto-scroll from fighting a manual scroll-up.
     public bool IsScrolledToBottom => ExtentHeight - ViewportHeight - VerticalOffset <= 1.0;

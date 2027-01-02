@@ -282,15 +282,16 @@
         <PackageReference Include="Devolutions.AvaloniaTheme.Linux" Version="2026.3.11" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
         <PackageReference Include="AvaloniaUI.DiagnosticsSupport" Version="2.2.0-beta3" Condition="'$(EnableAvaloniaDiagnostics)' == 'true'" />
         <PackageReference Include="CommunityToolkit.Mvvm" Version="8.*" />
-        <PackageReference Include="Avalonia.Controls.WebView" Version="12.0.0" />
+        <PackageReference Include="Avalonia.Controls.WebView" Version="12.1.2" />
         <PackageReference Include="Tmds.DBus.Protocol" Version="0.92.0" />
         <PackageReference Include="Devolutions.UniGetUI.Elevator" Version="2.6.1.3" GeneratePathProperty="true" ExcludeAssets="build;buildTransitive;native" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
-        <PackageReference Include="Devolutions.Pinget.Cli.Rust" Version="0.13.0" GeneratePathProperty="true" ExcludeAssets="build;buildTransitive;native" />
+        <PackageReference Include="Devolutions.Pinget.Cli.Rust" Version="0.15.0" GeneratePathProperty="true" ExcludeAssets="build;buildTransitive;native" />
     </ItemGroup>
 
     <ItemGroup>
         <ProjectReference Include="..\UniGetUI.AgentSkills.Cli\UniGetUI.AgentSkills.Cli.csproj" />
         <ProjectReference Include="..\UniGetUI.Extensions.AgentSkills\UniGetUI.Extensions.AgentSkills.csproj" />
+        <ProjectReference Include="..\UniGetUI.Extensions.Drivers\UniGetUI.Extensions.Drivers.csproj" />
         <ProjectReference Include="..\UniGetUI.Core.Data\UniGetUI.Core.Data.csproj" />
         <ProjectReference Include="..\UniGetUI.Core.LanguageEngine\UniGetUI.Core.LanguageEngine.csproj" />
         <ProjectReference Include="..\UniGetUI.Core.Logger\UniGetUI.Core.Logging.csproj" />
@@ -318,18 +319,22 @@
     </ItemGroup>
 
     <ItemGroup>
+        <Content Include="ThirdPartyNotices\THIRD-PARTY-NOTICES.*" Link="%(Filename)%(Extension)"
+                 CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+
+    <ItemGroup>
         <AvaloniaResource Include="..\SharedAssets\Assets\Symbols\*.svg" Link="Assets\Symbols\%(Filename)%(Extension)" />
 
         <AvaloniaResource Include="..\SharedAssets\icon.ico" Link="Assets\icon.ico" />
         <AvaloniaResource Include="..\SharedAssets\Assets\Images\icon.png" Link="Assets\icon.png" />
+        <AvaloniaResource Include="..\SharedAssets\Linux\unigetui.desktop.in" Link="Assets\unigetui.desktop.in" />
         <AvaloniaResource Include="..\SharedAssets\Assets\Images\icon_unsquare.png" Link="Assets\icon_unsquare.png" />
         <AvaloniaResource Include="..\SharedAssets\Assets\Images\package_color.png" Link="Assets\package_color.png" />
         <AvaloniaResource Include="Assets\Images\maurice_penseur.png" />
         <AvaloniaResource Include="Assets\Images\launcher.png" />
         <AvaloniaResource Include="Assets\Images\Trophee.png" />
         <AvaloniaResource Include="Assets\Images\Empty_inbox.png" />
-        <AvaloniaResource Include="..\SharedAssets\Assets\SplashScreen.png" Link="Assets\SplashScreen.png" />
-        <AvaloniaResource Include="..\SharedAssets\Assets\SplashScreen.theme-dark.png" Link="Assets\SplashScreen.theme-dark.png" />
         <!-- Tray status icon variants: status colour encoded by the corner dot; light/dark tone per taskbar theme. -->
         <AvaloniaResource Include="..\SharedAssets\Assets\Images\tray_empty_black_legacy.ico" Link="Assets\tray_empty_black_legacy.ico" />
         <AvaloniaResource Include="..\SharedAssets\Assets\Images\tray_empty_white_legacy.ico" Link="Assets\tray_empty_white_legacy.ico" />
@@ -411,9 +416,6 @@
       </Compile>
       <Compile Update="Views\MainWindow.axaml.cs">
         <DependentUpon>MainWindow.axaml</DependentUpon>
-      </Compile>
-      <Compile Update="Views\SplashWindow.axaml.cs">
-        <DependentUpon>SplashWindow.axaml</DependentUpon>
       </Compile>
       <Compile Update="Views\Pages\AbstractPackagesPage.axaml.cs">
         <DependentUpon>AbstractPackagesPage.axaml</DependentUpon>

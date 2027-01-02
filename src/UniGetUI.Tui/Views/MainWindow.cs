@@ -218,7 +218,11 @@ internal sealed class MainWindow : Window
             _ = TuiUpdatesPolicy.OnUpdatesLoadedAsync(isFirst);
         });
 
-        UpgradablePackagesLoader.Instance.FinishedLoading += (_, _) => Handle();
+        UpgradablePackagesLoader.Instance.FinishedLoading += (_, e) =>
+        {
+            // A remote rescan only lists; installing updates is left to the next ordinary check.
+            if (!e.ListingOnly) Handle();
+        };
         if (UpgradablePackagesLoader.Instance.IsLoaded && !UpgradablePackagesLoader.Instance.IsLoading) Handle();
     }
 
@@ -245,7 +249,7 @@ internal sealed class MainWindow : Window
             if (installed.IsLoading) await installed.WaitForCurrentLoadAsync();
             if (!TuiEngine.IsFakeData)
             {
-                foreach (var report in ManagerHealthEvaluator.ManagersNeedingAttention(TuiEngine.Managers))
+                foreach (var report in ManagerHealthEvaluator.ManagersNeedingAttention(TuiEngine.Managers, ManagerHealthStore.SessionStartedUtc))
                     TuiNotifications.Warning(
                         CoreTools.Translate("{0} is not working properly", report.Manager.DisplayName),
                         ManagerHealthEvaluator.Describe(report) + " "

@@ -4,10 +4,12 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using UniGetUI.Avalonia.Infrastructure;
 using UniGetUI.Avalonia.ViewModels.Pages.LogPages;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Operations;
+using UniGetUI.PackageEngine.PackageLoader;
 using UniGetUI.PackageOperations;
 
 namespace UniGetUI.Avalonia.Views.DialogPages;
@@ -20,7 +22,7 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
     {
         _operation = operation;
         InitializeComponent();
-        Title = operation.Metadata.FailureMessage;
+        Title = operation.Metadata.FailureMessage.Split('\n')[0].TrimEnd(':', ' ');
 
         HeaderContent.Text =
             $"{operation.Metadata.FailureMessage}.\n"
@@ -41,11 +43,15 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
         };
         closeButton.Click += (_, _) => Close();
 
-        var retryButton = BuildRetryButton(operation);
+        var primaryButton = operation is PackageOperation pkgOp
+            && !PackageOperation.CanRetryClosingLockingApps(pkgOp)
+            && PackageOperation.CanIgnoreUpdatesAfterFailure(pkgOp)
+            ? BuildIgnoreUpdatesButton(pkgOp)
+            : BuildRetryButton(operation);
 
-        ButtonsLayout.Children.Add(retryButton);
+        ButtonsLayout.Children.Add(primaryButton);
         ButtonsLayout.Children.Add(closeButton);
-        Grid.SetColumn(retryButton, 0);
+        Grid.SetColumn(primaryButton, 0);
         Grid.SetColumn(closeButton, 1);
     }
 
@@ -61,12 +67,9 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
         var lines = new List<LogLineItem>();
         foreach (var (text, type) in _operation.GetOutput())
         {
-            IBrush brush = type switch
-            {
-                AbstractOperation.LineType.Error => errorBrush,
-                AbstractOperation.LineType.VerboseDetails => debugBrush,
-                _ => normalBrush,
-            };
+            IBrush brush = AbstractOperation.IsErrorLine(type, operationFailed: true)
+                ? errorBrush
+                : type is AbstractOperation.LineType.VerboseDetails ? debugBrush : normalBrush;
             lines.Add(new LogLineItem(text, brush));
         }
         OutputText.SetLines(lines);
@@ -85,8 +88,45 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
         Dispatcher.UIThread.Post(OutputText.ScrollToBottom, DispatcherPriority.Background);
     }
 
+    private Control BuildIgnoreUpdatesButton(PackageOperation operation)
+    {
+        var button = new SplitButton
+        {
+            Content = CoreTools.Translate("Ignore updates for this package"),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            Classes = { "operation-dialog-action" },
+        };
+        button.Click += async (_, _) =>
+        {
+            Close();
+            await UpgradablePackagesLoader.Instance.IgnoreUpdatesAsync(operation.Package);
+        };
+
+        var flyout = new MenuFlyout();
+        flyout.Items.Add(MenuItem(CoreTools.Translate("Retry"),
+            () => { operation.Retry(AbstractOperation.RetryMode.Retry); Close(); }));
+        foreach (var item in CollectRetryMenuItems(operation))
+            flyout.Items.Add(item);
+        button.Flyout = flyout;
+        return button;
+    }
+
     private Control BuildRetryButton(AbstractOperation operation)
     {
+        if (operation is PackageOperation pkgOp && PackageOperation.CanRetryClosingLockingApps(pkgOp))
+        {
+            var otherOptions = CollectRetryMenuItems(operation, includeCloseLockingApps: false);
+            otherOptions.Insert(0, MenuItem(CoreTools.Translate("Retry"),
+                () => { operation.Retry(AbstractOperation.RetryMode.Retry); Close(); }));
+            return SplitRetryButton(
+                operation,
+                otherOptions,
+                AbstractOperation.RetryMode.Retry_CloseLockingApps,
+                CoreTools.Translate("Close them and retry")
+            );
+        }
+
         var retryOptions = CollectRetryMenuItems(operation);
         string defaultRetryMode = AbstractOperation.RetryMode.Retry;
         string defaultRetryLabel = CoreTools.Translate("Retry");
@@ -97,11 +137,14 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
         return SplitRetryButton(operation, retryOptions, defaultRetryMode, defaultRetryLabel);
     }
 
-    private List<MenuItem> CollectRetryMenuItems(AbstractOperation operation)
+    private List<MenuItem> CollectRetryMenuItems(AbstractOperation operation, bool includeCloseLockingApps = true)
     {
         var retryOptions = new List<MenuItem>();
         if (operation is PackageOperation pkgOp)
         {
+            if (includeCloseLockingApps && PackageOperation.CanRetryClosingLockingApps(pkgOp))
+                retryOptions.Add(MenuItem(CoreTools.Translate("Close the programs using its files and retry"),
+                    () => { operation.Retry(AbstractOperation.RetryMode.Retry_CloseLockingApps); Close(); }));
             AddPackageRetryOptions(retryOptions, operation, pkgOp);
             return retryOptions;
         }
@@ -123,7 +166,7 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
     {
         var caps = pkgOp.Package.Manager.Capabilities;
 
-        if (OperatingSystem.IsWindows() && !pkgOp.Options.RunAsAdministrator && caps.CanRunAsAdmin)
+        if (OperatingSystem.IsWindows() && !pkgOp.WillRunElevated && caps.CanRunAsAdmin)
             retryOptions.Add(MenuItem(CoreTools.Translate("Retry as administrator"),
                 () => { operation.Retry(AbstractOperation.RetryMode.Retry_AsAdmin); Close(); }));
 
@@ -136,11 +179,16 @@ public partial class OperationFailedDialog : UniGetUI.Avalonia.Views.DialogPages
             retryOptions.Add(MenuItem(CoreTools.Translate("Retry skipping integrity checks"),
                 () => { operation.Retry(AbstractOperation.RetryMode.Retry_SkipIntegrity); Close(); }));
 
-        if (!PackageOperation.CanRetryClosingRunningApp(pkgOp))
-            return;
+        if (PackageOperation.CanRetryClosingRunningApp(pkgOp))
+            retryOptions.Add(MenuItem(CoreTools.Translate("Force-close app and retry"),
+                () => { operation.Retry(AbstractOperation.RetryMode.Retry_CloseRunningApp); Close(); }));
 
-        retryOptions.Add(MenuItem(CoreTools.Translate("Force-close app and retry"),
-            () => { operation.Retry(AbstractOperation.RetryMode.Retry_CloseRunningApp); Close(); }));
+        if (RetryAfterRestartService.CanQueue(pkgOp))
+            retryOptions.Add(MenuItem(CoreTools.Translate("Retry after the next restart"),
+                () => { RetryAfterRestartService.Queue(pkgOp); Close(); }));
+        else if (RetryAfterRestartService.IsQueued(pkgOp))
+            retryOptions.Add(MenuItem(CoreTools.Translate("Don't retry after the restart"),
+                () => { RetryAfterRestartService.Cancel(pkgOp); Close(); }));
     }
 
     private Control SimpleRetryButton(AbstractOperation operation, string retryMode, string label)

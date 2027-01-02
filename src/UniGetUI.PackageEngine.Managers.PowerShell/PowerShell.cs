@@ -95,7 +95,7 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                     FileName = Status.ExecutablePath,
                     Arguments =
                         Status.ExecutableCallArgs
-                        + " \"Get-InstalledModule | ForEach-Object { $_.Name + [char]9 + $_.Version + [char]9 + $_.Repository }\"",
+                        + " \"" + InstalledListingCommand + "\"",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     RedirectStandardInput = true,
@@ -110,7 +110,9 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                 p
             );
 
+            PrepareProcessEnvironment(p.StartInfo.Environment);
             p.Start();
+            Task<string> stderr = p.StandardError.ReadToEndAsync();
             string? line;
             List<string> outputLines = [];
             while ((line = p.StandardOutput.ReadLine()) is not null)
@@ -119,12 +121,31 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                 outputLines.Add(line);
             }
 
-            logger.AddToStdErr(p.StandardError.ReadToEnd());
+            string error = stderr.GetAwaiter().GetResult();
+            logger.AddToStdErr(error);
             p.WaitForExit();
             logger.Close(p.ExitCode);
+            if (p.ExitCode != 0)
+            {
+                var failure = new InvalidOperationException(
+                    $"{Name} exited with code {p.ExitCode} while listing packages: {error.Trim()}"
+                );
+                Logger.Warn(failure.Message);
+                UniGetUI.PackageEngine.Interfaces.PackageListingScope.ReportIncomplete(failure);
+            }
 
             return ParseInstalledPackages(outputLines, this);
         }
+
+        // Resolve the command before clearing errors so handled PowerShellGet startup errors
+        // do not count as package listing failures. Redirected output otherwise uses the OEM code
+        // page, which garbles non-ASCII module paths.
+        internal const string InstalledListingCommand =
+            "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {};"
+            + " $null = Get-Command Get-InstalledModule -ErrorAction Stop;"
+            + " $Error.Clear(); Get-InstalledModule | ForEach-Object { $_.Name + [char]9 + $_.Version + [char]9 + $_.Repository + [char]9 + $_.InstalledLocation };"
+            + " if (@($Error | Where-Object { -not ($_.Exception -is [Management.Automation.ArgumentTransformationMetadataException]"
+            + " -and $_.InvocationInfo.Line -match '^\\s*\\$(Installed|Updated)Date\\s*=\\s*\\$null\\s*$') }).Count -gt 0) { exit 1 }";
 
         protected override bool UseSubstringSearch => true;
 
@@ -146,6 +167,26 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
             found = _found;
             path = _path;
             callArguments = " -NoProfile -Command";
+        }
+
+        public override void PrepareProcessEnvironment(IDictionary<string, string?> environment)
+        {
+            WindowsPowerShellModulePath.Apply(environment);
+
+            // PowerShellGet's Add-Type compilation can fail with an inherited Windows temp
+            // directory. Use the user's temp directory without replacing custom temp locations.
+            string systemTemp = Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            string userTemp = Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp");
+            foreach (string variable in new[] { "TEMP", "TMP" })
+            {
+                if (environment.TryGetValue(variable, out string? value)
+                    && value is not null
+                    && string.Equals(Path.TrimEndingDirectorySeparator(value), systemTemp, StringComparison.OrdinalIgnoreCase))
+                {
+                    Directory.CreateDirectory(userTemp);
+                    environment[variable] = userTemp;
+                }
+            }
         }
 
         protected override IReadOnlyList<string> _getOperationCallArgs(
@@ -183,6 +224,7 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                     StandardOutputEncoding = Encoding.UTF8,
                 },
             };
+            PrepareProcessEnvironment(process.StartInfo.Environment);
             process.Start();
             version = process.StandardOutput.ReadToEnd().Trim();
         }
@@ -214,6 +256,11 @@ namespace UniGetUI.PackageEngine.Managers.PowerShellManager
                         manager.SourcesHelper.Factory.GetSourceOrDefault(elements[2]),
                         manager
                     )
+                    {
+                        InstallLocation = elements.Length > 3
+                            ? UniGetUI.PackageEngine.Managers.PowerShellManager.PowerShellModuleLocation.From(elements[3], elements[0], elements[1])
+                            : null,
+                    }
                 );
             }
 

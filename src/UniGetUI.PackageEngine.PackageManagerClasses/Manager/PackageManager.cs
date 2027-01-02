@@ -55,12 +55,23 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
 
         public virtual bool IdentifiersAreQuotedOnCommandLine => false;
 
+        public virtual void PrepareProcessEnvironment(IDictionary<string, string?> environment) { }
+        public virtual void PrepareProcessEnvironment(
+            IDictionary<string, string?> environment,
+            bool isBackgroundOperation,
+            string packageName
+        ) => PrepareProcessEnvironment(environment);
+
         public virtual bool CanUpdateToExactVersion =>
             Capabilities.SupportsCustomVersions
             && Capabilities.SupportsCustomVersionsOnUpdate
             && Capabilities.CanListVersions;
 
+        public virtual IManagerSource? FindVirtualSource(string name, string id) => null;
+
         protected virtual bool? IsEligibleUpdateTarget(IPackage update, string version) => true;
+
+        protected virtual bool IsUpdateSuppressed(IPackage update) => false;
 
         protected virtual IReadOnlyList<string> ListVersionsForUpdateSelection(IPackage update, bool includePreReleases) =>
             DetailsHelper.GetVersions(update);
@@ -108,15 +119,31 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                 )
                     return null;
 
-                Logger.Info(
-                    $"Offering {update.Id} {target} instead of {update.NewVersionString}: major updates are skipped for this package."
-                );
-                var overrides = update.OverridenOptions;
-                overrides.PinUpdateToNewVersion = true;
-                return new Package(update.Name, update.Id, update.VersionString, target, update.Source, this, overrides)
+                var withinMajor = new Package(
+                    update.Name,
+                    update.Id,
+                    update.VersionString,
+                    target,
+                    update.Source,
+                    this,
+                    update.OverridenOptions
+                )
                 {
                     RequiresReinstallToUpdate = update.RequiresReinstallToUpdate,
                 };
+                if (IsUpdateSuppressed(withinMajor))
+                {
+                    Logger.Info(
+                        $"Not offering {update.Id} {target} within its installed major: that update is suppressed until a newer version is available."
+                    );
+                    return null;
+                }
+
+                Logger.Info(
+                    $"Offering {update.Id} {target} instead of {update.NewVersionString}: major updates are skipped for this package."
+                );
+                withinMajor.OverridenOptions.PinUpdateToNewVersion = true;
+                return withinMajor;
             }
             catch (Exception ex)
             {
@@ -239,6 +266,7 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         }
 
         private readonly bool _baseConstructorCalled;
+        private readonly Lock _initializeLock = new();
         private bool _ready;
 
         public PackageManager()
@@ -291,6 +319,21 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
 
         public virtual void Initialize()
         {
+            bool shouldInitializeSources;
+            lock (_initializeLock)
+            {
+                InitializeCore(out shouldInitializeSources);
+            }
+
+            if (shouldInitializeSources)
+            {
+                InitializeSourcesSafely();
+            }
+        }
+
+        private void InitializeCore(out bool shouldInitializeSources)
+        {
+            shouldInitializeSources = false;
             IsInitializing = true;
             try
             {
@@ -305,7 +348,15 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     return;
                 }
 
-                // Find package manager executable
+                if (!IsEnabledByDefault && _recordOptInDisabledState())
+                {
+                    Status = new() { Version = CoreTools.Translate("{0} is disabled", DisplayName) };
+                    Logger.ImportantInfo($"{Name} is off until it is enabled in Settings");
+                    return;
+                }
+
+                // Find package manager executable; until it answers, absence is unproven.
+                Status.Probed = false;
                 _loadManagerExecutableFile(
                     out bool found,
                     out string path,
@@ -321,10 +372,13 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     return;
                 }
 
-                Status = new ManagerStatus();
-                Status.Found = found;
-                Status.ExecutablePath = path;
-                Status.ExecutableCallArgs = callArguments;
+                Status = new ManagerStatus
+                {
+                    Found = found,
+                    Probed = true,
+                    ExecutablePath = path,
+                    ExecutableCallArgs = callArguments,
+                };
 
                 if (!Status.Found)
                 { // Do not load version of managers that were not found
@@ -348,7 +402,7 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                 // Finish initialization
                 _performExtraLoadingSteps();
                 _ready = true;
-                _initializeSources();
+                shouldInitializeSources = true;
             }
             catch (Exception ex)
             {
@@ -360,6 +414,83 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                 IsInitializing = false;
                 ManagerHealthStore.NotifyChanged(Name);
             }
+        }
+
+        private void InitializeSourcesSafely()
+        {
+            try
+            {
+                _initializeSources();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"An error occurred while initialising sources for package manager {Name}");
+                Logger.Error(ex);
+            }
+        }
+
+        internal bool IsCachedExecutableMissing()
+        {
+            string executablePath = Status.ExecutablePath;
+            return !string.IsNullOrWhiteSpace(executablePath)
+                && Path.IsPathRooted(executablePath)
+                && !File.Exists(executablePath);
+        }
+
+        public bool TryReloadMissingExecutable() => TryReloadMissingExecutable(refreshSources: true);
+
+        internal bool TryReloadMissingExecutable(bool refreshSources)
+        {
+            if (!IsEnabled() || !IsCachedExecutableMissing())
+            {
+                return false;
+            }
+
+            bool reloaded;
+
+            bool shouldInitializeSources;
+            lock (_initializeLock)
+            {
+                if (!IsEnabled())
+                {
+                    return false;
+                }
+
+                // Another thread may have already reloaded the manager while we waited for the lock.
+                if (!IsCachedExecutableMissing())
+                {
+                    return IsReady();
+                }
+
+                string missingPath = Status.ExecutablePath;
+                Logger.Warn(
+                    $"The cached executable path for {Name} ({missingPath}) no longer exists; re-detecting the executable..."
+                );
+
+                PersistedEnvironment.Refresh();
+                InitializeCore(out shouldInitializeSources);
+
+                reloaded = IsReady() && !IsCachedExecutableMissing();
+                if (reloaded)
+                {
+                    Logger.ImportantInfo(
+                        $"Reloaded {Name} with executable path {Status.ExecutablePath}"
+                    );
+                }
+                else
+                {
+                    Logger.Warn(
+                        $"Could not find a replacement executable for {Name} after {missingPath} disappeared."
+                    );
+                }
+            }
+
+            if (refreshSources && shouldInitializeSources)
+            {
+                InitializeSourcesSafely();
+            }
+
+            return reloaded;
         }
 
         /// <summary>
@@ -530,6 +661,13 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
             return !Settings.GetDictionaryItem<string, bool>(Settings.K.DisabledManagers, Name);
         }
 
+        /// <summary>
+        /// Whether the manager turns itself on the first time it is found. A manager that returns
+        /// false is recorded as disabled on its first initialization, before its executable is
+        /// looked for, and stays off until the user enables it.
+        /// </summary>
+        protected virtual bool IsEnabledByDefault => true;
+
         private static readonly object _defaultEnabledStateLock = new();
 
         private bool _recordDefaultEnabledState(bool found)
@@ -541,6 +679,18 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
 
                 Settings.SetDictionaryItem(Settings.K.DisabledManagers, Name, !found);
                 return !found;
+            }
+        }
+
+        private bool _recordOptInDisabledState()
+        {
+            lock (_defaultEnabledStateLock)
+            {
+                if (Settings.DictionaryContainsKey<string, bool>(Settings.K.DisabledManagers, Name))
+                    return false;
+
+                Settings.SetDictionaryItem(Settings.K.DisabledManagers, Name, true);
+                return true;
             }
         }
 
@@ -753,15 +903,30 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
             public bool Skipped;
             public Exception? FastRepairCause;
             public Exception? Failure;
+            public Exception? Incomplete;
+            public Exception? IncompleteNotFromSource;
         }
 
         private IReadOnlyList<IPackage> TrackListing(
             ManagerListingKind kind,
             Func<ListingOutcome, IReadOnlyList<IPackage>> listing,
             out bool failed
+        ) => TrackListing(kind, listing, out failed, out _);
+
+        private IReadOnlyList<IPackage> TrackListing(
+            ManagerListingKind kind,
+            Func<ListingOutcome, IReadOnlyList<IPackage>> listing,
+            out bool failed,
+            out ListingFailureKind failure
         )
         {
             ListingOutcome outcome = new() { Started = Stopwatch.GetTimestamp() };
+            using var tracking = PackageListingScope.TrackFailures(error =>
+            {
+                Interlocked.CompareExchange(ref outcome.Incomplete, error, null);
+                if (error is not ListingSourceUnavailableException)
+                    Interlocked.CompareExchange(ref outcome.IncompleteNotFromSource, error, null);
+            });
             long start = Stopwatch.GetTimestamp();
             IReadOnlyList<IPackage> packages = listing(outcome);
             if (!outcome.Skipped && outcome.Failure is null && WasStoppedSince(outcome.Started))
@@ -775,7 +940,42 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                 else if (kind is ManagerListingKind.Updates)
                     LastUpdatesListingFailed = true;
             }
-            failed = outcome.Failure is not null;
+            Exception? healthFailure = outcome.Failure;
+            Exception? healthIncomplete = null;
+            if (outcome.Incomplete is { } incomplete)
+            {
+                Logger.Warn($"Manager {Name} returned an incomplete {kind} listing: {incomplete.Message}");
+                if (healthFailure is null || ReferenceEquals(healthFailure, incomplete))
+                {
+                    if (outcome.IncompleteNotFromSource is { } other)
+                    {
+                        healthFailure = other;
+                    }
+                    else
+                    {
+                        healthFailure = null;
+                        healthIncomplete = incomplete;
+                    }
+                }
+                outcome.Failure ??= incomplete;
+            }
+            // A skipped inventory listing did not list anything, so it cannot count as listed.
+            failed =
+                outcome.Failure is not null
+                || (outcome.Skipped && kind is ManagerListingKind.Installed or ManagerListingKind.Updates);
+            // Classified from the failure the health record keeps, so the two agree: a timeout
+            // behind an unavailable source, and a timed-out first attempt, count as timeouts.
+            Exception? classified = healthFailure ?? outcome.Failure;
+            failure = !failed ? ListingFailureKind.None
+                : classified is null ? ListingFailureKind.NotRun
+                : ManagerHealthStore.IsTimeout(classified)
+                    || (outcome.FastRepairCause is not null && ManagerHealthStore.IsTimeout(outcome.FastRepairCause))
+                    ? ListingFailureKind.TimedOut
+                : ListingFailureKind.Failed;
+            if (kind is ManagerListingKind.Installed)
+                LastInstalledListingFailed = failed;
+            else if (kind is ManagerListingKind.Updates)
+                LastUpdatesListingFailed = failed;
 
             if (!outcome.Skipped)
             {
@@ -784,8 +984,9 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     kind,
                     Stopwatch.GetElapsedTime(start),
                     packages.Count,
-                    outcome.Failure,
-                    outcome.FastRepairCause
+                    healthFailure,
+                    outcome.FastRepairCause,
+                    healthIncomplete
                 );
             }
 
@@ -850,6 +1051,20 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
             bool elevated = false
         )
         {
+            if (
+                string.Equals(
+                    fileName,
+                    Status.ExecutablePath,
+                    OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal
+                )
+                && TryReloadMissingExecutable()
+            )
+            {
+                fileName = Status.ExecutablePath;
+            }
+
             if (string.IsNullOrWhiteSpace(fileName))
             {
                 throw new InvalidOperationException(
@@ -974,6 +1189,7 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     !SecondAttempt
                     && !WasStoppedSince(outcome.Started)
                     && (RetryListingTasksOnTimeout || e is not TimeoutException)
+                    && !PackageListingScope.IsListingOnly
                 )
                 {
                     Logger.Warn(
@@ -1000,13 +1216,15 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         /// </summary>
         public bool LastUpdatesListingFailed { get; private set; }
 
-        public IReadOnlyList<IPackage> GetAvailableUpdates()
+        public IReadOnlyList<IPackage> GetAvailableUpdates() => GetAvailableUpdates(out _);
+
+        public IReadOnlyList<IPackage> GetAvailableUpdates(out bool failed)
         {
             LastUpdatesListingFailed = false;
             return TrackListing(
                 ManagerListingKind.Updates,
                 outcome => _getAvailableUpdates(false, outcome),
-                out _
+                out failed
             );
         }
 
@@ -1029,7 +1247,12 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
             }
             try
             {
-                if (!SecondAttempt)
+                // Nobody may be present during a listing-only scan, so it must not change the
+                // manager itself or a working tree, only a catalogue.
+                if (
+                    !SecondAttempt
+                    && (!PackageListingScope.IsListingOnly || IndexRefreshUpdatesOnlyCatalogues)
+                )
                 {
                     RefreshPackageIndexesSafely();
                 }
@@ -1050,6 +1273,7 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     !SecondAttempt
                     && !WasStoppedSince(outcome.Started)
                     && (RetryListingTasksOnTimeout || e is not TimeoutException)
+                    && !PackageListingScope.IsListingOnly
                 )
                 {
                     Logger.Warn(
@@ -1084,13 +1308,23 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         public void InvalidateInstalledPackages() =>
             Interlocked.Increment(ref _installedPackagesGeneration);
 
-        public IReadOnlyList<IPackage> GetInstalledPackages()
+        public IReadOnlyList<IPackage> GetInstalledPackages() => GetInstalledPackages(out _);
+
+        public IReadOnlyList<IPackage> GetInstalledPackages(out bool failed)
+        {
+            var packages = ListInstalledPackages(out ListingFailureKind failure);
+            failed = failure is not ListingFailureKind.None;
+            return packages;
+        }
+
+        public IReadOnlyList<IPackage> ListInstalledPackages(out ListingFailureKind failure)
         {
             LastInstalledListingFailed = false;
             return TrackListing(
                 ManagerListingKind.Installed,
                 outcome => _getInstalledPackages(false, outcome),
-                out _
+                out _,
+                out failure
             );
         }
 
@@ -1129,6 +1363,8 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
                     !SecondAttempt
                     && !WasStoppedSince(outcome.Started)
                     && (RetryListingTasksOnTimeout || e is not TimeoutException)
+                    // A listing-only scan reports the failure rather than repairing the manager.
+                    && !PackageListingScope.IsListingOnly
                 )
                 {
                     Logger.Warn(
@@ -1176,16 +1412,30 @@ namespace UniGetUI.PackageEngine.ManagerClasses.Manager
         /// Refreshes the Package Manager sources/indexes
         /// Each manager MUST implement this method.
         /// </summary>
+        /// <summary>
+        /// Whether <see cref="RefreshPackageIndexes"/> only updates the manager's package catalogues.
+        /// A manager whose refresh also updates the manager itself or a working tree (for example
+        /// <c>scoop update</c>, <c>brew update</c> or a <c>git pull</c>) leaves this false, and its
+        /// refresh is skipped in listing-only scans.
+        /// </summary>
+        protected virtual bool IndexRefreshUpdatesOnlyCatalogues => false;
+
         public virtual void RefreshPackageIndexes()
         {
             Logger.Debug($"Manager {Name} has not implemented RefreshPackageIndexes");
         }
 
         /// <summary>
-        /// Attempt a live, fast, repair method when an exception occurs (for example, reconnect to COM Server)
+        /// Attempt a live, fast, repair method when an exception occurs (for example, reconnect to COM Server
+        /// or re-detect an executable whose path moved after an upgrade)
         /// </summary>
         public virtual void AttemptFastRepair()
         {
+            if (TryReloadMissingExecutable())
+            {
+                return;
+            }
+
             Logger.Debug($"Manager {Name} has not implemented AttemptFastRepair");
         }
     }

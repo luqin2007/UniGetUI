@@ -17,6 +17,7 @@ using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
+using UniGetUI.PackageEngine.Serializable;
 
 namespace UniGetUI.Avalonia.Views.Pages;
 
@@ -54,7 +55,11 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
         NoMatches_BackgroundText = CoreTools.Translate("No results were found matching the input criteria"),
     })
     {
-        ViewModel.PackagesLoaded += reason => { _ = WhenPackagesLoaded(); };
+        ViewModel.PackagesLoaded += reason =>
+        {
+            // A remote rescan only lists; installing updates is left to the next ordinary check.
+            if (!ViewModel.LastLoadWasListingOnly) _ = WhenPackagesLoaded();
+        };
         if (UpgradablePackagesLoader.Instance is { } upgradableLoader)
         {
             upgradableLoader.PackagesChanged += (_, e) =>
@@ -114,11 +119,7 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
             if (MainWindow.Instance is not { } window
                 || !await IgnoreUpdatesConfirmationDialog.ConfirmAsync(window, packages)) return;
             foreach (var pkg in packages)
-            {
-                await pkg.AddToIgnoredUpdatesAsync();
-                UpgradablePackagesLoader.Instance.Remove(pkg);
-                UpgradablePackagesLoader.Instance.IgnoredPackages[pkg.Id] = pkg;
-            }
+                await UpgradablePackagesLoader.Instance.IgnoreUpdatesAsync(pkg);
         });
         EnableWhen(ignoreButton, () => HasCheckedPackages);
         ViewModel.AddToolbarButton("clipboard_list", CoreTools.Translate("Manage ignored updates"),
@@ -208,9 +209,7 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
         {
             var pkg = SelectedItem;
             if (pkg is null) return;
-            _ = pkg.AddToIgnoredUpdatesAsync();
-            UpgradablePackagesLoader.Instance.Remove(pkg);
-            UpgradablePackagesLoader.Instance.IgnoredPackages[pkg.Id] = pkg;
+            _ = UpgradablePackagesLoader.Instance.IgnoreUpdatesAsync(pkg);
         };
 
         var menuSkipVersion = new MenuItem
@@ -222,9 +221,7 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
         {
             var pkg = SelectedItem;
             if (pkg is null) return;
-            _ = pkg.AddToIgnoredUpdatesAsync(pkg.NewVersionString);
-            UpgradablePackagesLoader.Instance.Remove(pkg);
-            UpgradablePackagesLoader.Instance.IgnoredPackages[pkg.Id] = pkg;
+            _ = UpgradablePackagesLoader.Instance.IgnoreUpdatesAsync(pkg, pkg.NewVersionString);
         };
 
         // ── Pause updates submenu ──────────────────────────────────────────
@@ -251,9 +248,7 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
             {
                 var pkg = SelectedItem;
                 if (pkg is null) return;
-                _ = pkg.AddToIgnoredUpdatesAsync("<" + t.GetDateFromNow());
-                UpgradablePackagesLoader.Instance.IgnoredPackages[pkg.Id] = pkg;
-                UpgradablePackagesLoader.Instance.Remove(pkg);
+                _ = UpgradablePackagesLoader.Instance.IgnoreUpdatesAsync(pkg, "<" + t.GetDateFromNow());
             };
             menuPause.Items.Add(item);
         }
@@ -417,7 +412,7 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
         bool keepUpdatesPaused = false,
         Action<UpdatePackageOperation>? beforeStart = null)
     {
-        List<UpdatePackageOperation> started = [];
+        List<(IPackage Package, InstallOptions Options)> candidates = [];
         foreach (var listed in packages)
         {
             var pkg = keepUpdatesPaused
@@ -428,7 +423,23 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
                 pkg, elevated: elevated, interactive: interactive, no_integrity: no_integrity);
             if (PackageOperation.HasPendingOperation(pkg, OperationType.Update)) continue;
             if (background && PackageOperation.IsLeftOutOfBulkUpdates(pkg, opts)) continue;
-            var op = new UpdatePackageOperation(pkg, opts)
+            candidates.Add((pkg, opts));
+        }
+
+        IReadOnlySet<IPackage> batched = AvaloniaPackageOperationHelper.RegisterHomebrewUpdateBatches(
+            candidates,
+            background
+        );
+        List<(IPackage Package, InstallOptions Options, UpdatePackageOperation Operation)> updates = [];
+        foreach (var candidate in candidates)
+        {
+            var pkg = candidate.Package;
+            var opts = candidate.Options;
+            var op = new UpdatePackageOperation(
+                pkg,
+                opts,
+                IgnoreParallelInstalls: batched.Contains(pkg)
+            )
             {
                 IsBackgroundOperation = background,
                 KeepUpdatesPaused = keepUpdatesPaused,
@@ -436,11 +447,15 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
             op.OperationSucceeded += (_, _) => TelemetryHandler.UpdatePackage(pkg, TEL_OP_RESULT.SUCCESS);
             op.OperationFailed += (_, _) => TelemetryHandler.UpdatePackage(pkg, TEL_OP_RESULT.FAILED);
             AvaloniaOperationRegistry.Add(op);
-            beforeStart?.Invoke(op);
-            _ = op.MainThread();
-            started.Add(op);
+            updates.Add((pkg, opts, op));
+        }
+        foreach (var update in updates)
+        {
+            beforeStart?.Invoke(update.Operation);
+            _ = update.Operation.MainThread();
         }
 
+        List<UpdatePackageOperation> started = [.. updates.Select(update => update.Operation)];
         return started;
     }
 
@@ -538,9 +553,17 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
             {
                 bool firstUpdateAppsPass = AutomaticQuitMonitor.IsFirstUpdateAppsPass(
                     hasUpdateAppsArgument, checkSucceeded, foundUpdates: true, UpdateAppsPassHandled);
-                var started = await AvaloniaPackageOperationHelper.UpdateAllAsync(background: true);
+                var unattended = upgradable
+                    .Where(p => AutoUpdatesDatabase.IsInstalledUnattended(p, ScheduleInstallTargets.AllPackages))
+                    .ToList();
+                var started = await AvaloniaPackageOperationHelper.UpdateInBackgroundAsync(unattended);
                 bool launched = started.Count > 0;
-                ShowUpgradingPackagesNotification(await PackageOperation.WithoutUpdatesLeftOutOfBulkAsync(upgradable));
+                ShowUpgradingPackagesNotification(await PackageOperation.WithoutUpdatesLeftOutOfBulkAsync(unattended));
+                var heldBack = upgradable
+                    .Where(p => !unattended.Contains(p, ReferenceEqualityComparer.Instance))
+                    .ToList();
+                if (heldBack.Count > 0)
+                    ShowAvailableUpdatesNotification(heldBack);
                 Logger.Warn("Automatic install of updates has been enabled via Command Line (user settings have been overriden)");
                 if (firstUpdateAppsPass && AutomaticQuitMonitor.ShouldQuitAfterInstallPass(launched, checkSucceeded))
                     QuitAfterAutomaticUpdates.QuitWhenOperationsFinish(nothingToInstall: !launched);
@@ -560,14 +583,13 @@ public class SoftwareUpdatesPage : AbstractPackagesPage
 
     private static async Task<bool> LaunchScheduledUpdate(IReadOnlyList<IPackage> upgradable)
     {
-        bool markedOnly = MaintenanceScheduleStore.GetInstallTargets()
-            is ScheduleInstallTargets.MarkedPackagesOnly;
+        var installTargets = MaintenanceScheduleStore.GetInstallTargets();
 
         List<IPackage> candidates = [];
         List<IPackage> skipped = [];
         foreach (var package in upgradable)
         {
-            if (!markedOnly || AutoUpdatesDatabase.IsAutoUpdated(package))
+            if (AutoUpdatesDatabase.IsInstalledUnattended(package, installTargets))
                 candidates.Add(package);
             else
                 skipped.Add(package);

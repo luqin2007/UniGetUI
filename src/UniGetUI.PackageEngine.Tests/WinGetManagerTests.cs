@@ -2,19 +2,24 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Devolutions.Pinget.Core;
+using Microsoft.Win32;
 using UniGetUI.Core.Data;
 using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine.Classes.Manager;
+using UniGetUI.PackageEngine.Classes.Manager.ManagerHelpers;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.WingetManager;
 using UniGetUI.PackageEngine.ManagerClasses.Classes;
 using UniGetUI.PackageEngine.Operations;
 using UniGetUI.PackageEngine.PackageClasses;
+using UniGetUI.PackageEngine.PackageLoader;
 using UniGetUI.PackageEngine.Serializable;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Assertions;
 using UniGetUI.PackageEngine.Tests.Infrastructure.Builders;
+using UniGetUI.PackageEngine.Tests.Infrastructure.Fakes;
+using UniGetUI.PackageEngine.Tests.Infrastructure.Helpers;
 
 namespace UniGetUI.PackageEngine.Tests;
 
@@ -51,6 +56,7 @@ public sealed class WinGetManagerTests : IDisposable
         SetNoPackagesHaveBeenLoaded(false);
         NativePackageHandler.Clear();
         WinGetHelper.Instance = null!;
+        WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused = false;
         CoreData.TEST_DataDirectoryOverride = null;
         if (Directory.Exists(_testRoot))
         {
@@ -142,6 +148,240 @@ public sealed class WinGetManagerTests : IDisposable
         PackageAssert.Matches(Assert.Single(packages), "Contoso Tool", "Contoso.Tool", "1.2.3");
     }
 
+    // Issue #3889: WinGet reports an installed version outside every range its manifests map as
+    // "< X" or "> X", and orders it by X first, then "< X" < "X" < "> X".
+    [Theory]
+    [InlineData("< 3.15.2", "3.15.2", -1)]
+    [InlineData("3.15.2", "< 3.15.2", 1)]
+    [InlineData("> 3.15.2", "3.15.2", 1)]
+    [InlineData("3.15.2", "> 3.15.2", -1)]
+    [InlineData("< 3.15.2", "> 3.15.2", -1)]
+    [InlineData("< 3.15.2", "< 3.15.2", 0)]
+    [InlineData("< 3.15.2", "3.16.0", -1)]
+    [InlineData("> 3.15.2", "3.14.0", 1)]
+    [InlineData("< 12.11.0.7065", "12.11.0.7065", -1)]
+    [InlineData("1.2.3", "1.2.4", -1)]
+    public void CompareVersionsOrdersApproximateVersionsAsWinGetDoes(string a, string b, int expected)
+    {
+        var comparison = new WinGet().CompareVersions(a, b);
+
+        Assert.NotNull(comparison);
+        Assert.Equal(expected, Math.Sign(comparison.Value));
+    }
+
+    [Fact]
+    public async Task UpdateFromAnApproximateInstalledVersionToItsBaseVersionIsListed()
+    {
+        var manager = new WinGet();
+        var installed = new InstalledPackagesLoader([manager]);
+        _ = new DiscoverablePackagesLoader([manager]);
+        var loader = new TestUpgradablePackagesLoader([manager]);
+        await installed.AddForeign(
+            new PackageBuilder()
+                .WithManager(manager)
+                .WithId("Python.Launcher")
+                .WithVersion("< 3.15.2")
+                .Build()
+        );
+        var update = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Python.Launcher")
+            .WithVersion("< 3.15.2")
+            .WithNewVersion("3.15.2")
+            .Build();
+
+        Assert.True(await loader.EvaluatePackageAsync(update));
+    }
+
+    [Fact]
+    public void EveryInstalledAndUpdateRowIsKeptAndPublishedForTheMicrosoftStoreManager()
+    {
+        var manager = new TestableWinGet();
+        IManagerSource msstoreCatalogSource = manager.Properties.KnownSources.Single(s => s.Name == "msstore");
+        var wingetPackage = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(manager.DefaultSource)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.2.3")
+            .Build();
+        // Win32 Store app, as `winget list` shows it: its Product ID from the msstore source.
+        var discord = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(msstoreCatalogSource)
+            .WithName("Discord")
+            .WithId("XPDC2RH70K22MN")
+            .WithVersion("1.0.9271")
+            .Build();
+        var localPcPackage = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(manager.LocalPcSource)
+            .WithName("Local App")
+            .WithId("ARP\\Machine\\X64\\LocalApp")
+            .WithVersion("1.0.0")
+            .Build();
+        // MSIX Store app, as `winget list` shows it.
+        var calculator = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(manager.MicrosoftStoreSource)
+            .WithName("Windows Calculator")
+            .WithId("MSIX\\Microsoft.WindowsCalculator_11.2607.0.0_x64__8wekyb3d8bbwe")
+            .WithVersion("11.2607.0.0")
+            .Build();
+        var edge = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(manager.MicrosoftStoreSource)
+            .WithName("Microsoft Edge")
+            .WithId("MSIX\\Microsoft.MicrosoftEdge.Stable_152.0.4191.66_neutral__8wekyb3d8bbwe")
+            .WithVersion("152.0.4191.66")
+            .Build();
+        var discordUpdate = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(msstoreCatalogSource)
+            .WithName("Discord")
+            .WithId("XPDC2RH70K22MN")
+            .WithVersion("1.0.9271")
+            .WithNewVersion("1.0.9280")
+            .Build();
+        var toolUpdate = new PackageBuilder()
+            .WithManager(manager)
+            .WithSource(manager.DefaultSource)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.2.3")
+            .WithNewVersion("1.3.0")
+            .Build();
+
+        WinGetHelper.Instance = new TestWinGetManagerHelper
+        {
+            GetInstalledPackagesHandler = () => [wingetPackage, discord, localPcPackage, calculator, edge],
+            GetAvailableUpdatesHandler = () => [toolUpdate, discordUpdate],
+        };
+
+        // WinGet comes first: it keeps every row, Store apps included, so they keep WinGet's uninstall.
+        Assert.Equal(
+            [wingetPackage.Id, discord.Id, localPcPackage.Id, calculator.Id, edge.Id],
+            manager.InvokeGetInstalledPackages().Select(p => p.Id)
+        );
+        Assert.Equal([toolUpdate.Id, discordUpdate.Id], manager.InvokeGetAvailableUpdates().Select(p => p.Id));
+
+        // The rows are published for the Microsoft Store manager, which leaves out what WinGet lists.
+        Assert.Equal(
+            [wingetPackage.Id, discord.Id, localPcPackage.Id, calculator.Id, edge.Id],
+            manager.PeekInstalledRows(TimeSpan.Zero)!.Select(p => p.Id)
+        );
+        Assert.Equal([toolUpdate.Id, discordUpdate.Id], manager.PeekUpdateRows(TimeSpan.Zero)!.Select(p => p.Id));
+
+        // A failed listing publishes no rows, so the Microsoft Store manager hides nothing.
+        WinGetHelper.Instance = new TestWinGetManagerHelper
+        {
+            GetInstalledPackagesHandler = () => throw new InvalidOperationException("winget failed"),
+        };
+        Assert.Throws<InvalidOperationException>(manager.InvokeGetInstalledPackages);
+        Assert.Null(manager.PeekInstalledRows(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void PublishedRowsWaitForAListingInProgress()
+    {
+        var manager = new TestableWinGet();
+        var row = new PackageBuilder().WithManager(manager).WithId("Contoso.Tool").Build();
+        using var release = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        WinGetHelper.Instance = new TestWinGetManagerHelper
+        {
+            GetInstalledPackagesHandler = () =>
+            {
+                started.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return [row];
+            },
+        };
+
+        // Nothing listed yet, and no listing started: at startup the first one may still be on its
+        // way, so a reader waits for it too. A short wait gives up with no rows.
+        Assert.Null(manager.PeekInstalledRows(TimeSpan.FromMilliseconds(50)));
+        Task<IReadOnlyList<IPackage>?> early = Task.Run(() => manager.PeekInstalledRows(TimeSpan.FromSeconds(30)));
+
+        Task listing = Task.Run(manager.InvokeGetInstalledPackages);
+        Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
+
+        // While it runs, a short wait gives up, and a longer one gets the rows it finds.
+        Assert.Null(manager.PeekInstalledRows(TimeSpan.FromMilliseconds(50)));
+        Task<IReadOnlyList<IPackage>?> waiting = Task.Run(() => manager.PeekInstalledRows(TimeSpan.FromSeconds(30)));
+        release.Set();
+        Assert.Equal([row.Id], waiting.GetAwaiter().GetResult()!.Select(p => p.Id));
+        Assert.Equal([row.Id], early.GetAwaiter().GetResult()!.Select(p => p.Id));
+        listing.GetAwaiter().GetResult();
+
+        // Once a listing has been published, a reader with nothing running gets it at once.
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal([row.Id], manager.PeekInstalledRows(TimeSpan.FromSeconds(30))!.Select(p => p.Id));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+    }
+
+    [Theory]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevatesSelf, Microsoft.Management.Deployment.PackageInstallerScope.User)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevatesSelf, Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.Unknown, Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    public void PerUserTargetIsNotPreElevatedWhenTheInstallerCanElevateItself(
+        Microsoft.Management.Deployment.ElevationRequirement requirement,
+        Microsoft.Management.Deployment.PackageInstallerScope installerScope
+    )
+    {
+        Assert.False(WinGetPkgOperationHelper.PreElevatesInstaller(requirement, installerScope, PackageScope.User));
+    }
+
+    [Theory]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevatesSelf, Microsoft.Management.Deployment.PackageInstallerScope.User, null)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevatesSelf, Microsoft.Management.Deployment.PackageInstallerScope.Unknown, PackageScope.Machine)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.Unknown, Microsoft.Management.Deployment.PackageInstallerScope.System, null)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevationRequired, Microsoft.Management.Deployment.PackageInstallerScope.User, PackageScope.User)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevationRequired, Microsoft.Management.Deployment.PackageInstallerScope.Unknown, null)]
+    public void InstallerIsPreElevatedWhenItRequiresElevationOrTargetsTheMachine(
+        Microsoft.Management.Deployment.ElevationRequirement requirement,
+        Microsoft.Management.Deployment.PackageInstallerScope installerScope,
+        string? targetScope
+    )
+    {
+        Assert.True(WinGetPkgOperationHelper.PreElevatesInstaller(requirement, installerScope, targetScope));
+    }
+
+    [Theory]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.ElevationProhibited, Microsoft.Management.Deployment.PackageInstallerScope.System, null)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.Unknown, Microsoft.Management.Deployment.PackageInstallerScope.User, null)]
+    [InlineData(Microsoft.Management.Deployment.ElevationRequirement.Unknown, Microsoft.Management.Deployment.PackageInstallerScope.Unknown, PackageScope.Machine)]
+    public void InstallerIsNotPreElevatedWithoutAnElevationOrMachineScopeRequirement(
+        Microsoft.Management.Deployment.ElevationRequirement requirement,
+        Microsoft.Management.Deployment.PackageInstallerScope installerScope,
+        string? targetScope
+    )
+    {
+        Assert.False(WinGetPkgOperationHelper.PreElevatesInstaller(requirement, installerScope, targetScope));
+    }
+
+    [Theory]
+    [InlineData(null, OperationType.Update, "User", PackageScope.User)]
+    [InlineData(null, OperationType.Uninstall, "user", PackageScope.User)]
+    [InlineData(null, OperationType.Update, "System", PackageScope.Machine)]
+    [InlineData(null, OperationType.Update, "", null)]
+    [InlineData(null, OperationType.Update, null, null)]
+    [InlineData(PackageScope.Machine, OperationType.Update, "User", PackageScope.Machine)]
+    [InlineData(PackageScope.User, OperationType.Update, "System", PackageScope.User)]
+    [InlineData(null, OperationType.Install, "User", null)]
+    public void PreElevationTargetsTheChosenScopeElseTheInstalledOne(
+        string? effectiveScope,
+        OperationType operation,
+        string? installedScope,
+        string? expected
+    )
+    {
+        Assert.Equal(
+            expected,
+            WinGetPkgOperationHelper.GetPreElevationTargetScope(effectiveScope, operation, () => installedScope)
+        );
+    }
+
     [Fact]
     public void NativeWinGetHelperPrefersSystemComBeforeBundledActivation()
     {
@@ -151,31 +391,361 @@ public sealed class WinGetManagerTests : IDisposable
         );
     }
 
-    [Fact]
-    public void NativeWinGetHelperSearchesEmptyQueryThroughCatalogDefaultSelector()
-    {
-        var request = Assert.Single(NativeWinGetHelper.GetSearchRequests(""));
+    private const string QuickenProductCode = "{62D93E3E-2F8E-42BD-9343-896F4F0031D3}";
+    private const string OtherProductCode = "{11111111-1111-1111-1111-111111111111}";
 
-        Assert.Equal(Microsoft.Management.Deployment.PackageMatchField.CatalogDefault, request.Field);
-        Assert.True(request.IsSelector);
-        Assert.Equal((uint)SearchLimits.MaxEmptyQueryResultsPerSource, request.ResultLimit);
+    private static bool UpgradesInstalledProduct(
+        string[] installedCodes,
+        string? installedScope,
+        string[] newestCodes,
+        Microsoft.Management.Deployment.PackageInstallerScope newestScope
+    ) =>
+        NativeWinGetHelper.UpgradesInstalledProduct(
+            new NativeWinGetHelper.InstalledProduct(installedCodes, () => installedScope),
+            new NativeWinGetHelper.NewestProduct(newestCodes, newestScope)
+        );
+
+    [Theory]
+    [InlineData("System", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("system", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("User", Microsoft.Management.Deployment.PackageInstallerScope.User)]
+    public void ReinstallOnlyUpdateIsNotListedWhenTheNewestVersionInstallsTheInstalledProduct(
+        string installedScope,
+        Microsoft.Management.Deployment.PackageInstallerScope newestScope
+    )
+    {
+        Assert.True(
+            UpgradesInstalledProduct(
+                [QuickenProductCode, "Quicken"],
+                installedScope,
+                [QuickenProductCode.ToLowerInvariant()],
+                newestScope
+            )
+        );
+    }
+
+    [Theory]
+    [InlineData("System", Microsoft.Management.Deployment.PackageInstallerScope.User)]
+    [InlineData("User", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("Machine", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("Unknown", Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData(null, Microsoft.Management.Deployment.PackageInstallerScope.System)]
+    [InlineData("System", Microsoft.Management.Deployment.PackageInstallerScope.Unknown)]
+    public void ReinstallOnlyUpdateIsListedWhenTheScopeChangesOrCannotBeCompared(
+        string? installedScope,
+        Microsoft.Management.Deployment.PackageInstallerScope newestScope
+    )
+    {
+        Assert.False(
+            UpgradesInstalledProduct([QuickenProductCode], installedScope, [QuickenProductCode], newestScope)
+        );
+    }
+
+    private const string StandaloneBatteryHubCode = "{7E0B5C2A-3F4D-4C8E-9B61-2D5A8F1C4E93}_is1";
+    private const string DoronBatteryHubCode = "3dbe5c54-f0bc-5ecd-8ed5-c18e28514bdd";
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsNotListedWhenNoVersionOfThePackageDeclaresTheInstalledProduct()
+    {
+        Assert.False(
+            NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(
+                [StandaloneBatteryHubCode],
+                [[DoronBatteryHubCode], [], [DoronBatteryHubCode]]
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsListedWhenAnOlderVersionDeclaresTheInstalledProduct()
+    {
+        Assert.True(
+            NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(
+                ["audacity_is1"],
+                [[OtherProductCode, "{1991CCF7-A663-43C6-B471-FC22CEB19EC8}"], ["Audacity_is1"]]
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsListedWhenTheNewestVersionDeclaresTheInstalledProduct()
+    {
+        Assert.True(
+            NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(
+                [QuickenProductCode],
+                [[QuickenProductCode.ToLowerInvariant()]]
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsNotListedWhenTheInstalledProductHasNoCode()
+    {
+        Assert.False(NativeWinGetHelper.AnyVersionDeclaresInstalledProduct([], [["", " ", OtherProductCode]]));
+        Assert.False(
+            NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(["", " "], [["", " ", OtherProductCode]])
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIdentityCheckStopsReadingVersionsOnceOneMatches()
+    {
+        int read = 0;
+        IEnumerable<IReadOnlyList<string>> Versions()
+        {
+            read++;
+            yield return [OtherProductCode];
+            read++;
+            yield return ["Audacity_is1"];
+            read++;
+            throw new InvalidOperationException("read past the match");
+        }
+
+        Assert.True(NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(["Audacity_is1"], Versions()));
+        Assert.Equal(2, read);
+    }
+
+    private static NativeWinGetHelper.CatalogVersionProduct CatalogVersion(
+        string? catalogId,
+        string packageId,
+        string version,
+        string channel,
+        string[] productCodes
+    ) => new(catalogId, packageId, version, channel, productCodes);
+
+    private static bool ReplacementDeclaresInstalledProduct(
+        string installedCode,
+        NativeWinGetHelper.CatalogVersionProduct newest,
+        params NativeWinGetHelper.CatalogVersionProduct[] versions
+    ) =>
+        NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(
+            [installedCode],
+            NativeWinGetHelper.ProductCodesOfReplacement(
+                newest,
+                versions.Length,
+                i => new NativeWinGetHelper.CatalogVersionKey(
+                    versions[i].CatalogId,
+                    versions[i].Version,
+                    versions[i].Channel
+                ),
+                i => versions[i]
+            )
+        );
+
+    private static readonly NativeWinGetHelper.CatalogVersionProduct NewestBatteryHub = CatalogVersion("Microsoft.Winget.Source_8wekyb3d8bbwe",
+        "DORON177.BatteryHub",
+        "2.0.7",
+        "",
+        [DoronBatteryHubCode]
+    );
+
+    [Fact]
+    public void ReinstallOnlyUpdateIgnoresProductCodesFromACorrelatedCatalog()
+    {
+        Assert.False(
+            ReplacementDeclaresInstalledProduct(
+                StandaloneBatteryHubCode,
+                NewestBatteryHub,
+                NewestBatteryHub,
+                CatalogVersion("Winget-Repo", "krisgfx9.BatteryHub", "1.1.0", "", [StandaloneBatteryHubCode]),
+                CatalogVersion("Winget-Repo", "DORON177.BatteryHub", "1.1.0", "", [StandaloneBatteryHubCode])
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIgnoresProductCodesFromAnotherPackageOnTheSameCatalog()
+    {
+        Assert.False(
+            ReplacementDeclaresInstalledProduct(
+                StandaloneBatteryHubCode,
+                NewestBatteryHub,
+                CatalogVersion(NewestBatteryHub.CatalogId,
+                    "krisgfx9.BatteryHub",
+                    "1.1.0",
+                    "",
+                    [StandaloneBatteryHubCode]
+                )
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateAcceptsAnOlderVersionOfTheReplacementOnItsCatalog()
+    {
+        Assert.True(
+            ReplacementDeclaresInstalledProduct(
+                StandaloneBatteryHubCode,
+                NewestBatteryHub,
+                CatalogVersion("Winget-Repo", "krisgfx9.BatteryHub", "1.1.0", "", [OtherProductCode]),
+                NewestBatteryHub,
+                CatalogVersion(NewestBatteryHub.CatalogId,
+                    "doron177.batteryhub",
+                    "1.2.0",
+                    "",
+                    [StandaloneBatteryHubCode]
+                )
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateReadsNoVersionOfAnotherCatalog()
+    {
+        int read = 0;
+        NativeWinGetHelper.CatalogVersionKey[] keys =
+        [
+            new("Winget-Repo", "1.1.0", ""),
+            new("msstore", "1.0.0", ""),
+        ];
+
+        Assert.False(
+            NativeWinGetHelper.AnyVersionDeclaresInstalledProduct(
+                [StandaloneBatteryHubCode],
+                NativeWinGetHelper.ProductCodesOfReplacement(
+                    NewestBatteryHub,
+                    keys.Length,
+                    i => keys[i],
+                    _ =>
+                    {
+                        read++;
+                        return null;
+                    }
+                )
+            )
+        );
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsListedWhenTheProductChanges()
+    {
+        Assert.False(
+            UpgradesInstalledProduct(
+                ["Audacity_is1"],
+                "System",
+                [OtherProductCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateIsListedWhenAnotherInstallerOfTheNewestVersionInstallsADifferentProduct()
+    {
+        Assert.False(
+            UpgradesInstalledProduct(
+                [QuickenProductCode],
+                "System",
+                [QuickenProductCode, OtherProductCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateComparesTheNewestCodesAgainstTheInstalledOnes()
+    {
+        Assert.True(
+            UpgradesInstalledProduct(
+                [QuickenProductCode, OtherProductCode],
+                "System",
+                [QuickenProductCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+        Assert.False(
+            UpgradesInstalledProduct(
+                [QuickenProductCode],
+                "System",
+                [QuickenProductCode, OtherProductCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void ReinstallOnlyUpdateIsListedWhenTheNewestVersionDeclaresNoProductCode(string? newestCode)
+    {
+        Assert.False(
+            UpgradesInstalledProduct(
+                ["", " ", QuickenProductCode],
+                "System",
+                newestCode is null ? [] : [newestCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+    }
+
+    [Fact]
+    public void ReinstallOnlyUpdateReadsTheInstalledScopeOnlyWhenTheProductMatches()
+    {
+        bool scopeRead = false;
+        bool upgrades = NativeWinGetHelper.UpgradesInstalledProduct(
+            new NativeWinGetHelper.InstalledProduct(
+                ["Audacity_is1"],
+                () =>
+                {
+                    scopeRead = true;
+                    return "System";
+                }
+            ),
+            new NativeWinGetHelper.NewestProduct(
+                [OtherProductCode],
+                Microsoft.Management.Deployment.PackageInstallerScope.System
+            )
+        );
+
+        Assert.False(upgrades);
+        Assert.False(scopeRead);
+    }
+
+    [Fact]
+    public void NativeWinGetHelperSearchesEmptyQueryThroughCli()
+    {
+        var manager = new TestableWinGet();
+        var expectedPackage = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("Contoso Tool")
+            .WithId("Contoso.Tool")
+            .WithVersion("1.2.3")
+            .Build();
+        List<string> cliQueries = [];
+        var cliHelper = new TestWinGetManagerHelper
+        {
+            FindPackagesHandler = query =>
+            {
+                cliQueries.Add(query);
+                return [expectedPackage];
+            },
+        };
+        var helper = new NativeWinGetHelper(
+            manager,
+            systemCliHelperFactory: _ => cliHelper,
+            skipInitialization: true,
+            localPackagesProvider: null
+        );
+
+        var packages = helper.FindPackages_UnSafe("");
+
+        Assert.Equal([""], cliQueries);
+        PackageAssert.Matches(Assert.Single(packages), "Contoso Tool", "Contoso.Tool", "1.2.3");
     }
 
     [Fact]
     public void NativeWinGetHelperSearchesQueryByNameIdAndMonikerFilters()
     {
-        var requests = NativeWinGetHelper.GetSearchRequests("contoso");
-
         Assert.Equal(
             [
                 Microsoft.Management.Deployment.PackageMatchField.Name,
                 Microsoft.Management.Deployment.PackageMatchField.Id,
                 Microsoft.Management.Deployment.PackageMatchField.Moniker,
             ],
-            requests.Select(request => request.Field)
+            NativeWinGetHelper.SearchFields
         );
-        Assert.All(requests, request => Assert.False(request.IsSelector));
-        Assert.All(requests, request => Assert.Null(request.ResultLimit));
     }
 
     [Fact]
@@ -1105,6 +1675,129 @@ public sealed class WinGetManagerTests : IDisposable
         Assert.Equal("Valve.Steam", Assert.Single(helper.BuildUpdatePackages(response)).Id);
     }
 
+    [Fact]
+    public void PingetCliHelperKeepsTheInstalledEntryOfACatalogLinkedRow()
+    {
+        var helper = new PingetCliHelper(new WinGet(), @"C:\Program Files\UniGetUI\pinget.exe");
+        ListResponse response = PingetCorrelatedListResponse("OpenTTD.OpenTTD", @"ARP\Machine\X86\OpenTTD");
+
+        Package installed = Assert.Single(helper.BuildInstalledPackages(response));
+        Assert.Equal("OpenTTD.OpenTTD", installed.Id);
+        Assert.Equal(new ArpInstalledEntry(ArpHive.Machine, ArpView.Registry32, "OpenTTD"), installed.InstalledEntry);
+        Assert.Equal(@"D:\SteamLibrary\steamapps\common\OpenTTD", installed.InstallLocation);
+    }
+
+    [Fact]
+    public void PingetCliHelperNamesTheEntryOfAnUncorrelatedRowFromItsId()
+    {
+        var helper = new PingetCliHelper(new WinGet(), @"C:\Program Files\UniGetUI\pinget.exe");
+        ListResponse response = PingetCliHelper.DeserializeJson<ListResponse>(
+            """
+            {
+                "Matches": [
+                    {
+                        "Name": "Some Tool",
+                        "Id": "ARP\\User\\X64\\SomeTool",
+                        "LocalId": null,
+                        "InstalledVersion": "1.0",
+                        "AvailableVersion": null,
+                        "SourceName": null,
+                        "PackageFamilyNames": [],
+                        "ProductCodes": [],
+                        "UpgradeCodes": []
+                    }
+                ],
+                "Warnings": [],
+                "Truncated": false
+            }
+            """);
+
+        Package installed = Assert.Single(helper.BuildInstalledPackages(response));
+        Assert.Equal(new ArpInstalledEntry(ArpHive.User, ArpView.Registry64, "SomeTool"), installed.InstalledEntry);
+    }
+
+    [Theory]
+    [InlineData(@"ARP\Machine\X64\Git_is1", ArpHive.Machine, ArpView.Registry64, "Git_is1")]
+    [InlineData(@"ARP\User\X64\{771FD6B0-FA20-440A-A002-3B3BAC16DC50}_is1", ArpHive.User, ArpView.Registry64, "{771FD6B0-FA20-440A-A002-3B3BAC16DC50}_is1")]
+    [InlineData(@"ARP\Machine\X86\Mozilla Firefox 133.0 (x86 en-US)", ArpHive.Machine, ArpView.Registry32, "Mozilla Firefox 133.0 (x86 en-US)")]
+    [InlineData(@"ARP\Machine\Arm64\7-Zip", ArpHive.Machine, ArpView.Registry64, "7-Zip")]
+    public void WinGetLocalIdentifiersNameTheirAppsAndFeaturesEntry(string localId, ArpHive hive, ArpView view, string key)
+    {
+        Assert.Equal(new ArpInstalledEntry(hive, view, key), WinGetInstalledEntry.FromLocalId(localId));
+    }
+
+    [Fact]
+    public void WinGetMsixLocalIdentifiersNameTheirPackageFamily()
+    {
+        const string fullName = "Microsoft.VisualStudioCode_1.0.140.0_neutral__8wekyb3d8bbwe";
+        var expected = new MsixInstalledEntry("Microsoft.VisualStudioCode_8wekyb3d8bbwe", fullName);
+
+        Assert.Equal(expected, WinGetInstalledEntry.FromLocalId(@"MSIX\" + fullName));
+        Assert.Equal(expected, WinGetInstalledEntry.FromLocalId(@"MSIX\" + fullName, ["Microsoft.VisualStudioCode_8wekyb3d8bbwe"]));
+        Assert.Null(WinGetInstalledEntry.FromLocalId(@"MSIX\" + fullName, ["Contoso.Other_8wekyb3d8bbwe"]));
+        Assert.Null(WinGetInstalledEntry.FromLocalId("MSIX\\Contoso.App_1.0.0.0_neutral__8we\0kyb3d8bbwe"));
+    }
+
+    [Fact]
+    public void WinGetAsksForFamilyNamesOnlyForMsixIdentifiers()
+    {
+        int reads = 0;
+        IReadOnlyList<string> Read() { reads++; return ["Microsoft.VisualStudioCode_8wekyb3d8bbwe"]; }
+
+        Assert.Null(NativeWinGetHelper.ReadMsixFamilyNames(@"ARP\Machine\X64\Git_is1", Read));
+        Assert.Null(NativeWinGetHelper.ReadMsixFamilyNames(null, Read));
+        Assert.Equal(0, reads);
+        Assert.Equal(
+            ["Microsoft.VisualStudioCode_8wekyb3d8bbwe"],
+            NativeWinGetHelper.ReadMsixFamilyNames(@"MSIX\Microsoft.VisualStudioCode_1.0.140.0_neutral__8wekyb3d8bbwe", Read));
+        // A failed read loses the cross-check, not the row.
+        Assert.Null(NativeWinGetHelper.ReadMsixFamilyNames(
+            @"MSIX\Microsoft.VisualStudioCode_1.0.140.0_neutral__8wekyb3d8bbwe",
+            () => throw new System.Runtime.InteropServices.COMException("server gone")));
+    }
+
+    [Fact]
+    public void WinGetInstallLocationsAreReadFromTheEntryRatherThanTheComServer()
+    {
+        // GetMetadata(InstalledLocation) crashes WinGet's COM server before 1.11 when the value is
+        // absent (microsoft/winget-cli#5349); the entry's own key is read instead.
+        string root = $@"Software\UniGetUI.Tests\{Guid.NewGuid():N}";
+        try
+        {
+            using (var withLocation = Registry.CurrentUser.CreateSubKey($@"{root}\SomeTool_is1"))
+                withLocation.SetValue("InstallLocation", @"C:\Users\Test\AppData\Local\Programs\SomeTool");
+            using (Registry.CurrentUser.CreateSubKey($@"{root}\NoLocation_is1")) { }
+
+            Assert.Equal(
+                @"C:\Users\Test\AppData\Local\Programs\SomeTool",
+                WinGetInstalledEntry.ReadInstallLocation(new ArpInstalledEntry(ArpHive.User, ArpView.Registry64, "SomeTool_is1"), root)
+            );
+            Assert.Null(WinGetInstalledEntry.ReadInstallLocation(new ArpInstalledEntry(ArpHive.User, ArpView.Registry64, "NoLocation_is1"), root));
+            Assert.Null(WinGetInstalledEntry.ReadInstallLocation(new ArpInstalledEntry(ArpHive.User, ArpView.Registry64, "Missing_is1"), root));
+            Assert.Null(WinGetInstalledEntry.ReadInstallLocation(
+                new MsixInstalledEntry("Microsoft.VisualStudioCode_8wekyb3d8bbwe", "Microsoft.VisualStudioCode_1.0.140.0_neutral__8wekyb3d8bbwe"), root));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Git.Git")]
+    [InlineData(@"ARP\Machine\X64\")]
+    [InlineData(@"ARP\Machine\X64\Outer\Inner")]
+    [InlineData("ARP\\Machine\\X64\\Git\0_is1")]
+    [InlineData(@"ARP\Everyone\X64\Git_is1")]
+    [InlineData(@"ARP\Machine\Neutral\Git_is1")]
+    [InlineData(@"ARP\Machine\Arm\Git_is1")]
+    [InlineData(@"MSIX\NotAFullName")]
+    public void OtherWinGetIdentifiersNameNoEntry(string? localId)
+    {
+        Assert.Null(WinGetInstalledEntry.FromLocalId(localId));
+    }
+
     [Theory]
     [InlineData(@"ARP\Machine\X86\Steam App 1536610", LocalSourceKind.Steam)]
     [InlineData(@"ARP\User\X64\Uplay Install 4311", LocalSourceKind.Ubisoft)]
@@ -1392,6 +2085,179 @@ public sealed class WinGetManagerTests : IDisposable
         Assert.Equal(1, snapshots);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeWinGetListingOnlyCallsDoNotReuseAnEarlierSnapshot(bool updates)
+    {
+        WinGet.MarkSourceIndexRefreshed();
+        int snapshots = 0;
+        var helper = new NativeWinGetHelper(
+            new TestableWinGet(),
+            systemCliHelperFactory: null,
+            skipInitialization: true,
+            localPackagesProvider: () =>
+            {
+                snapshots++;
+                return [];
+            }
+        );
+        Func<IReadOnlyList<Package>> list = updates
+            ? helper.GetAvailableUpdates_UnSafe
+            : helper.GetInstalledPackages_UnSafe;
+
+        Assert.Empty(list());
+        using var scope = PackageListingScope.EnterListingOnly();
+        Assert.Empty(list());
+        Assert.Empty(list());
+
+        Assert.Equal(3, snapshots);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeWinGetSkippedPackagesMarkTheListingIncompleteWithoutCliFallback(bool updates)
+    {
+        WinGet.MarkSourceIndexRefreshed();
+        int fallbacks = 0;
+        var helper = new NativeWinGetHelper(
+            new TestableWinGet(),
+            systemCliHelperFactory: _ =>
+            {
+                fallbacks++;
+                throw new InvalidOperationException("A skipped row must not trigger CLI recovery.");
+            },
+            skipInitialization: true,
+            localPackagesProvider: () => [null!, null!]
+        );
+        Func<IReadOnlyList<Package>> list = updates
+            ? helper.GetAvailableUpdates_UnSafe
+            : helper.GetInstalledPackages_UnSafe;
+        List<Exception> failures = [];
+
+        using var tracking = PackageListingScope.TrackFailures(failures.Add);
+        Assert.Empty(list());
+        Assert.Equal(2, failures.Count);
+        Assert.All(failures, error => Assert.IsType<NullReferenceException>(error));
+
+        failures.Clear();
+        using var scope = PackageListingScope.EnterListingOnly();
+        var failure = Assert.Throws<NullReferenceException>(() => list());
+        Assert.Same(failure, Assert.Single(failures));
+        Assert.Equal(0, fallbacks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeWinGetSuccessfulCatalogFallbackReplaysIncompleteStateForEveryListing(bool skipUnavailableCatalog)
+    {
+        WinGet.MarkSourceIndexRefreshed();
+        int snapshots = 0;
+        int cliFallbacks = 0;
+        List<string> attempts = [];
+        var helper = new NativeWinGetHelper(
+            new TestableWinGet(),
+            systemCliHelperFactory: _ =>
+            {
+                cliFallbacks++;
+                throw new InvalidOperationException("An omitted catalog must not trigger CLI recovery.");
+            },
+            skipInitialization: true,
+            localPackagesProvider: () =>
+            {
+                snapshots++;
+                string[] configuredCatalogs = skipUnavailableCatalog ? ["offline", "winget"] : ["winget"];
+                var catalogs = NativeWinGetHelper.SelectReachableCatalogs(
+                    configuredCatalogs,
+                    static catalog => catalog,
+                    static catalog => catalog != "offline"
+                );
+                bool found = NativeWinGetHelper.FindWithFallbacks(
+                    catalogs,
+                    static _ => false,
+                    selected =>
+                    {
+                        attempts.Add(selected.Count == 0 ? "(installed)" : string.Join("+", selected));
+                        return selected.Count == 0;
+                    },
+                    static result => result
+                );
+                Assert.True(found);
+                return [];
+            }
+        );
+        int expectedFailures = skipUnavailableCatalog ? 2 : 1;
+        List<Exception> firstFailures = [];
+        using (PackageListingScope.TrackFailures(firstFailures.Add))
+            Assert.Empty(helper.GetInstalledPackages_UnSafe());
+        Assert.Equal(expectedFailures, firstFailures.Count);
+        Assert.Equal(["winget", "(installed)"], attempts);
+
+        List<Exception> cachedFailures = [];
+        using (PackageListingScope.TrackFailures(cachedFailures.Add))
+            Assert.Empty(helper.GetAvailableUpdates_UnSafe());
+        Assert.Equal(firstFailures, cachedFailures);
+        Assert.Equal(1, snapshots);
+        Assert.Equal(["winget", "(installed)"], attempts);
+
+        List<Exception> strictFailures = [];
+        using var tracking = PackageListingScope.TrackFailures(strictFailures.Add);
+        using var scope = PackageListingScope.EnterListingOnly();
+        var failure = Assert.ThrowsAny<InvalidOperationException>(helper.GetAvailableUpdates_UnSafe);
+        Assert.Same(failure, Assert.Single(strictFailures));
+        Assert.Equal(skipUnavailableCatalog, failure is ListingSourceUnavailableException);
+        Assert.Equal(2, snapshots);
+        Assert.Equal(skipUnavailableCatalog ? 2 : 3, attempts.Count);
+        Assert.Equal(0, cliFallbacks);
+    }
+
+    [Fact]
+    public void NativeWinGetUnavailableCatalogKeepsNormalCliFallbackButFailsListingOnly()
+    {
+        var manager = new TestableWinGet();
+        var expectedPackage = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.Tool")
+            .WithVersion("1.2.3")
+            .Build();
+        int cliListings = 0;
+        var fallback = new TestWinGetManagerHelper
+        {
+            GetInstalledPackagesHandler = () =>
+            {
+                cliListings++;
+                return [expectedPackage];
+            },
+        };
+        var helper = new NativeWinGetHelper(
+            manager,
+            systemCliHelperFactory: _ => fallback,
+            skipInitialization: true,
+            localPackagesProvider: () =>
+            {
+                NativeWinGetHelper.SelectReachableCatalogs(
+                    ["offline"],
+                    static catalog => catalog,
+                    static _ => false
+                );
+                return [];
+            }
+        );
+        List<Exception> failures = [];
+        using var tracking = PackageListingScope.TrackFailures(failures.Add);
+        Assert.Same(expectedPackage, Assert.Single(helper.GetInstalledPackages_UnSafe()));
+        var skipped = Assert.IsType<ListingSourceUnavailableException>(Assert.Single(failures));
+        Assert.Equal("offline", skipped.SourceName);
+
+        failures.Clear();
+        using var scope = PackageListingScope.EnterListingOnly();
+        var failure = Assert.Throws<ListingSourceUnavailableException>(helper.GetInstalledPackages_UnSafe);
+        Assert.Same(failure, Assert.Single(failures));
+        Assert.Equal(1, cliListings);
+    }
+
     [Fact]
     public void NativeWinGetHelperTakesAFreshSnapshotOnceTheInstalledPackagesAreInvalidated()
     {
@@ -1452,6 +2318,55 @@ public sealed class WinGetManagerTests : IDisposable
         );
 
         Assert.Equal("WinGet: Failed to connect to composite catalog.", exception.Message);
+    }
+
+    [Theory]
+    [InlineData("msstore,winget", "", "msstore+winget|winget|(installed)")]
+    [InlineData("winget", "", "winget|(installed)")]
+    [InlineData("msstore", "", "msstore|(installed)")]
+    [InlineData("msstore,winget", "winget", "msstore+winget|winget")]
+    [InlineData("msstore,winget", "msstore+winget", "msstore+winget")]
+    [InlineData("msstore,winget", "none", "msstore+winget|winget|(installed)")]
+    public void NativeWinGetHelperFallsBackToTheInstalledCatalogAlone(
+        string catalogList,
+        string succeedsWith,
+        string expectedAttempts
+    )
+    {
+        List<string> attempts = [];
+        List<string> retries = [];
+        List<Exception> failures = [];
+        string[] catalogs = catalogList.Split(',');
+
+        using var tracking = PackageListingScope.TrackFailures(failures.Add);
+        string result = NativeWinGetHelper.FindWithFallbacks(
+            catalogs,
+            static catalog => catalog == "msstore",
+            selected =>
+            {
+                string attempt = selected.Count == 0 ? "(installed)" : string.Join("+", selected);
+                attempts.Add(attempt);
+                return attempt;
+            },
+            attempt => attempt == succeedsWith || (succeedsWith == "" && attempt == "(installed)"),
+            (_, next) => retries.Add(next)
+        );
+
+        Assert.Equal(expectedAttempts, string.Join("|", attempts));
+        Assert.Equal(attempts[^1], result);
+        Assert.Equal(attempts.Count - 1, retries.Count);
+        Assert.Equal(retries.Count, failures.Count);
+    }
+
+    [Theory]
+    [InlineData("Microsoft.Rest", true)]
+    [InlineData("microsoft.rest", true)]
+    [InlineData("Microsoft.PreIndexed.Package", false)]
+    [InlineData("Microsoft.Test.Configurable", false)]
+    [InlineData(null, false)]
+    public void NativeWinGetHelperTreatsOnlyRestCatalogsAsOnlineOnly(string? type, bool onlineOnly)
+    {
+        Assert.Equal(onlineOnly, NativeWinGetHelper.IsOnlineOnlyCatalogType(type));
     }
 
     [Fact]
@@ -1656,6 +2571,40 @@ public sealed class WinGetManagerTests : IDisposable
         );
 
         Assert.Equal("https://example.test/x64-user.exe", details.InstallerUrl?.ToString());
+    }
+
+    [Fact]
+    public void PingetCliPackageDetailsProviderReadsPingetOutputAsUtf8()
+    {
+        ProcessStartInfo startInfo = PingetCliPackageDetailsProvider.CreatePingetStartInfo(
+            "pinget.exe",
+            ["show", "--id", "Contoso.Tool", "--output", "json"]
+        );
+
+        Assert.Equal(System.Text.Encoding.UTF8, startInfo.StandardOutputEncoding);
+        Assert.Equal(System.Text.Encoding.UTF8, startInfo.StandardErrorEncoding);
+        Assert.Equal(
+            ["show", "--id", "Contoso.Tool", "--output", "json"],
+            startInfo.ArgumentList
+        );
+    }
+
+    [Fact]
+    public void PingetCliPackageDetailsProviderDecodesUtf8ProcessOutputWithoutMojibake()
+    {
+        const string text = "Müller — Straße äö";
+        string file = Path.Combine(_testRoot, "utf8-output.txt");
+        File.WriteAllBytes(file, new System.Text.UTF8Encoding(false).GetBytes(text));
+
+        ProcessStartInfo startInfo = PingetCliPackageDetailsProvider.CreatePingetStartInfo(
+            "cmd.exe",
+            ["/d", "/c", "type", file]
+        );
+        using Process process = Process.Start(startInfo)!;
+        string output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        Assert.Equal(text, output);
     }
 
     [Fact]
@@ -2185,6 +3134,40 @@ public sealed class WinGetManagerTests : IDisposable
                 OperationType.Update
             )
         );
+    }
+
+    [Fact]
+    public void WinGetStopsOfferingARefusedUpdateWithinASkippedMajor()
+    {
+        var manager = new FixedVersionsWinGet(["2.0.0", "1.1.0", "1.0.0"]);
+        SetCliToolKind(manager, WinGetCliToolKind.SystemWinGet);
+        var listed = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.RefusedWithinMajor")
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+        InstallOptionsFactory.SaveForPackage(
+            new InstallOptions { OverridesNextLevelOpts = true, SkipMajorUpdates = true },
+            listed
+        );
+
+        var offered = manager.ResolveSkippedMajorUpdate(listed);
+        Assert.NotNull(offered);
+        Assert.Equal("1.1.0", offered.NewVersionString);
+        Assert.True(offered.OverridenOptions.PinUpdateToNewVersion);
+
+        var veredict = manager.OperationHelper.GetResult(
+            offered,
+            OperationType.Update,
+            [],
+            unchecked((int)0x8A150114)
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(listed));
+        Assert.Null(manager.ResolveSkippedMajorUpdate(listed));
+        Assert.False(listed.OverridenOptions.PinUpdateToNewVersion);
     }
 
     [Theory]
@@ -3024,6 +4007,113 @@ public sealed class WinGetManagerTests : IDisposable
     }
 
     [Fact]
+    public void WinGetInstallKeepsTheCatalogIdentifierAfterAnUninstallUsedTheLocalOne()
+    {
+        var manager = new WinGet();
+        SetCliToolKind(manager, WinGetCliToolKind.SystemWinGet);
+        var package = BuildNodeJsPackage(manager, "OpenJS.NodeJS.Reinstalled");
+        NativePackageHandler.AddLocalIdentifier(package, NodeJsLocalIdentifier);
+        package.OverridenOptions.WinGet_UseLocalIdentifier = true;
+
+        var uninstall = manager.OperationHelper.GetParameters(
+            package,
+            new InstallOptions(),
+            OperationType.Uninstall
+        );
+        var install = manager.OperationHelper.GetParameters(
+            package,
+            new InstallOptions
+            {
+                Version = "3.0.0",
+                Architecture = Architecture.x64,
+                InstallationScope = PackageScope.Machine,
+            },
+            OperationType.Install
+        );
+
+        Assert.Contains($"\"{NodeJsLocalIdentifier}\"", uninstall);
+        Assert.Contains("\"OpenJS.NodeJS.Reinstalled\"", install);
+        Assert.DoesNotContain($"\"{NodeJsLocalIdentifier}\"", install);
+        Assert.Contains("x64", install);
+        Assert.Contains("machine", install);
+    }
+
+    [Theory]
+    [InlineData("", "", null, null, "", "", "", "")]
+    [InlineData("--override /S", "", null, null, "", "", "", "")]
+    [InlineData("--version 1.2.0", "", null, null, "", "1.2.0", "", "")]
+    [InlineData("--version=1.2.0", "", null, null, "", "1.2.0", "", "")]
+    [InlineData("-v 1.2.0", "3.0.0", null, null, "--version", "1.2.0", "", "")]
+    [InlineData("--scope Machine", "", null, null, "", "", "machine", "")]
+    [InlineData("--scope machine", "", "user", null, "--scope", "", "machine", "")]
+    [InlineData("--scope everywhere", "", null, null, "--scope", "", "everywhere", "")]
+    [InlineData("-a x64", "", null, null, "", "", "", "x64")]
+    [InlineData("--architecture x64", "", null, "arm64", "--architecture", "", "", "x64")]
+    [InlineData("--architecture neutral", "", null, null, "--architecture", "", "", "neutral")]
+    [InlineData("--id Other.App --source msstore", "", null, null, "--id,--source", "", "", "")]
+    [InlineData("-s winget -m C:\\app.yaml", "", null, null, "-s,-m", "", "", "")]
+    [InlineData("--version \"1.2.0\"", "", null, null, "", "1.2.0", "", "")]
+    [InlineData("--scope \"machine\" -a \"x64\"", "", null, null, "", "", "machine", "x64")]
+    [InlineData("--override \"/S --version 9 /D=C:\\Apps\"", "", null, null, "", "", "", "")]
+    [InlineData("--installer-type msi", "", null, null, "--installer-type", "", "", "")]
+    [InlineData("--silent --version", "", null, null, "--version", "", "", "")]
+    [InlineData("--version \"\"", "", null, null, "--version", "", "", "")]
+    [InlineData("--locale fr-CA", "", null, null, "--locale", "", "", "")]
+    public void AReinstallChecksTheTargetTheCustomInstallParametersSelect(
+        string customInstall,
+        string version,
+        string? scope,
+        string? architecture,
+        string expectedConflicts,
+        string expectedVersion,
+        string expectedScope,
+        string expectedArchitecture
+    )
+    {
+        var options = new InstallOptions
+        {
+            Version = version,
+            CustomParameters_Install = customInstall.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList(),
+            CustomParameters_Uninstall = ["--id", "Uninstall.Only"],
+        };
+
+        var target = WinGetPkgOperationHelper.ResolveReinstallTarget(options, scope, architecture);
+
+        Assert.Equal(expectedConflicts, string.Join(",", target.Conflicts));
+        if (expectedConflicts.Length > 0)
+            return;
+        Assert.Equal(expectedVersion.Length > 0 ? expectedVersion : version, target.Version);
+        Assert.Equal(expectedScope.Length > 0 ? expectedScope : scope, target.Scope);
+        Assert.Equal(expectedArchitecture.Length > 0 ? expectedArchitecture : architecture, target.Architecture);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("--version 1.2.0", "--version|1.2.0")]
+    [InlineData("--version \"1.2.0\"", "--version|1.2.0")]
+    [InlineData("--override \"/S /D=C:\\Program Files\\App\"", "--override|/S /D=C:\\Program Files\\App")]
+    [InlineData("--override \"/S \\\"quoted\\\"\"", "--override|/S \"quoted\"")]
+    [InlineData("--override \"a \"\"b\"\" c\"", "--override|a \"b\" c")]
+    [InlineData("--location C:\\Apps\\ -a x64", "--location|C:\\Apps\\|-a|x64")]
+    [InlineData("--location \"C:\\Apps\\\\\" -a x64", "--location|C:\\Apps\\|-a|x64")]
+    [InlineData("\"\" --silent", "|--silent")]
+    public void CustomInstallArgumentsAreSplitTheWayWindowsPassesThemToWinGet(string commandLine, string expected)
+    {
+        Assert.Equal(expected, string.Join("|", WinGetPkgOperationHelper.SplitWindowsArguments(commandLine)));
+    }
+
+    [Fact]
+    public void AWinGetReinstallIsNotRefusedWhenItCannotBeCheckedWithoutTheComApi()
+    {
+        var manager = new WinGet();
+        var package = BuildNodeJsPackage(manager, "OpenJS.NodeJS.Unchecked");
+
+        Assert.Null(
+            manager.OperationHelper.GetReinstallRefusal(package, new InstallOptions { Version = "3.0.0" })
+        );
+    }
+
+    [Fact]
     public void WinGetInstallDoesNotRetryWithTheLocalIdentifier()
     {
         var manager = new WinGet();
@@ -3105,25 +4195,129 @@ public sealed class WinGetManagerTests : IDisposable
     [Fact]
     public void WinGetUpdateNotApplicableViaPingetWithZeroExitCodeFails()
     {
-        var manager = new WinGet();
-        SetCliToolKind(manager, WinGetCliToolKind.BundledPinget);
-        var package = new PackageBuilder()
-            .WithManager(manager)
-            .WithId("Contoso.Tool")
-            .WithVersion("1.0.0")
-            .WithNewVersion("2.0.0")
-            .Build();
+        var (manager, package) = BuildPingetUpdatePackage("Contoso.PhantomTool");
 
-        var veredict = manager.OperationHelper.GetResult(
-            package,
-            OperationType.Update,
-            ["No applicable upgrade found."],
-            0
-        );
+        var veredict = RunPingetNoUpgradeResult(manager, package, _ => ListResponseWith([], []));
 
         OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
         Assert.True(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
     }
+
+    [Fact]
+    public void WinGetPingetNoUpgradeKeepsTheUpdateWhenASecondLookupStillOffersIt()
+    {
+        var (manager, package) = BuildPingetUpdatePackage("Contoso.OfferedTool");
+        var queries = new List<ListQuery>();
+        ListResponse StillOffered(ListQuery query)
+        {
+            queries.Add(query);
+            return ListResponseWith(
+                [
+                    new ListMatch
+                    {
+                        Name = "Contoso Tool",
+                        Id = "Contoso.OfferedTool",
+                        LocalId = "Contoso.OfferedTool",
+                        InstalledVersion = "1.0.0",
+                        AvailableVersion = "2.0.0",
+                    },
+                ],
+                []
+            );
+        }
+
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            var veredict = RunPingetNoUpgradeResult(manager, package, StillOffered);
+            OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        }
+
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
+        Assert.False(WinGetPkgOperationHelper.ConsumeAlreadyUpgradedSuppression(package));
+        ListQuery query = queries[0];
+        Assert.Equal("Contoso.OfferedTool", query.Id);
+        Assert.True(query.Exact);
+        Assert.True(query.UpgradeOnly);
+        Assert.True(query.IncludeUnknown);
+        Assert.True(query.IncludePinned);
+    }
+
+    [Fact]
+    public void WinGetPingetNoUpgradeKeepsTheUpdateWhenTheSourceCannotBeRead()
+    {
+        var (manager, package) = BuildPingetUpdatePackage("Contoso.UnreadableTool");
+
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            RunPingetNoUpgradeResult(
+                manager,
+                package,
+                _ => ListResponseWith(
+                    [],
+                    [
+                        "Failed when searching source 'winget'; results will not be included: candidate source.msix failed: error sending request for url (https://cdn.winget.microsoft.com/cache/source.msix)",
+                    ]
+                )
+            );
+        }
+
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
+        Assert.False(WinGetPkgOperationHelper.ConsumeAlreadyUpgradedSuppression(package));
+    }
+
+    [Fact]
+    public void WinGetPingetNoUpgradeKeepsTheUpdateWhenTheSecondLookupThrows()
+    {
+        var (manager, package) = BuildPingetUpdatePackage("Contoso.LockedTool");
+
+        var veredict = RunPingetNoUpgradeResult(
+            manager,
+            package,
+            _ => throw new IOException("Failed locking file index.db (os error 33)")
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
+    }
+
+    private static (WinGet Manager, IPackage Package) BuildPingetUpdatePackage(string id)
+    {
+        var manager = new WinGet();
+        SetCliToolKind(manager, WinGetCliToolKind.BundledPinget);
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId(id)
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+        return (manager, package);
+    }
+
+    private static OperationVeredict RunPingetNoUpgradeResult(
+        WinGet manager,
+        IPackage package,
+        Func<ListQuery, ListResponse> listUpgrades
+    )
+    {
+        var original = WinGetPkgOperationHelper.ListUpgrades;
+        WinGetPkgOperationHelper.ListUpgrades = listUpgrades;
+        try
+        {
+            return manager.OperationHelper.GetResult(
+                package,
+                OperationType.Update,
+                ["No applicable upgrade found."],
+                0
+            );
+        }
+        finally
+        {
+            WinGetPkgOperationHelper.ListUpgrades = original;
+        }
+    }
+
+    private static ListResponse ListResponseWith(List<ListMatch> matches, List<string> warnings) =>
+        new() { Matches = matches, Warnings = warnings };
 
     [Fact]
     public void WinGetGenericPingetFailureDoesNotRetry()
@@ -3578,6 +4772,48 @@ public sealed class WinGetManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task WinGetPingetNoUpgradeExplainsAnUnreadableSourceToTheUser()
+    {
+        var (_, package) = BuildPingetUpdatePackage("Contoso.BusySourceTool");
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions());
+        var original = WinGetPkgOperationHelper.ListUpgrades;
+        WinGetPkgOperationHelper.ListUpgrades = _ => ListResponseWith([], ["Failed when searching source 'winget'"]);
+        try
+        {
+            var veredict = await operation.ProbeProcessVeredict(0, ["No applicable upgrade found."]);
+
+            OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+            Assert.Contains("busy or unreachable", operation.Metadata.FailureMessage);
+            Assert.DoesNotContain("may already be up to date", operation.Metadata.FailureMessage);
+            Assert.False(operation.Metadata.FailureMessage.EndsWith('.'));
+        }
+        finally
+        {
+            WinGetPkgOperationHelper.ListUpgrades = original;
+        }
+    }
+
+    [Fact]
+    public async Task WinGetPingetNoUpgradeConfirmedBySecondLookupKeepsTheUpToDateMessage()
+    {
+        var (_, package) = BuildPingetUpdatePackage("Contoso.ConfirmedTool");
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions());
+        var original = WinGetPkgOperationHelper.ListUpgrades;
+        WinGetPkgOperationHelper.ListUpgrades = _ => ListResponseWith([], []);
+        try
+        {
+            var veredict = await operation.ProbeProcessVeredict(0, ["No applicable upgrade found."]);
+
+            OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+            Assert.Contains("may already be up to date", operation.Metadata.FailureMessage);
+        }
+        finally
+        {
+            WinGetPkgOperationHelper.ListUpgrades = original;
+        }
+    }
+
+    [Fact]
     public async Task WinGetInstallerHashMismatchExplainsTheAdminBlock()
     {
         var manager = new WinGet();
@@ -3707,6 +4943,252 @@ public sealed class WinGetManagerTests : IDisposable
                 unchecked((int)0x8A150102)
             )
         );
+    }
+
+    [Fact]
+    public async Task WinGetUpdateWaitsAndRetriesWhileWindowsInstallerIsBusyThenExplainsTheFailure()
+    {
+        var manager = new WinGet();
+        SetCliToolKind(manager, WinGetCliToolKind.SystemWinGet);
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("EpicGames.EpicGamesLauncher.Busy")
+            .WithVersion("1.3.51.0")
+            .WithNewVersion("1.3.210.0")
+            .Build();
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions())
+        {
+            ElevationOverride = true,
+        };
+        string defaultMessage = operation.Metadata.FailureMessage;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var retry = await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []);
+            OperationAssert.HasVeredict(retry, OperationVeredict.AutoRetry);
+            Assert.True(operation.WaitsForWindowsInstallerBeforeNextAttempt);
+        }
+
+        var final = await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []);
+
+        OperationAssert.HasVeredict(final, OperationVeredict.Failure);
+        Assert.False(operation.WaitsForWindowsInstallerBeforeNextAttempt);
+        Assert.True(operation.FailedBecauseWindowsInstallerBusy);
+        Assert.NotEqual(defaultMessage, operation.Metadata.FailureMessage);
+        Assert.Contains("Another installation was still in progress", operation.Metadata.FailureMessage);
+    }
+
+    [Fact]
+    public void WinGetHelperKeepsAskingToRetryWhileWindowsInstallerIsBusy()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.BusyHelper")
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+
+        for (int attempt = 0; attempt <= PackageOperation.MaxWindowsInstallerBusyRetries; attempt++)
+            OperationAssert.HasVeredict(
+                manager.OperationHelper.GetResult(package, OperationType.Update, [], unchecked((int)0x8A150102)),
+                OperationVeredict.AutoRetry
+            );
+    }
+
+    [Fact]
+    public async Task WinGetBusyRetryBudgetResetsAfterADifferentResult()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.BusyReset")
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions())
+        {
+            ElevationOverride = true,
+        };
+
+        for (int attempt = 0; attempt < PackageOperation.MaxWindowsInstallerBusyRetries; attempt++)
+            OperationAssert.HasVeredict(
+                await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []),
+                OperationVeredict.AutoRetry
+            );
+        await operation.ProbeProcessVeredict(unchecked((int)0x8A150012), []);
+
+        OperationAssert.HasVeredict(
+            await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []),
+            OperationVeredict.AutoRetry
+        );
+    }
+
+    [Fact]
+    public async Task WinGetBusyRetryBudgetResetsWhenARunEndsWithoutAnotherResult()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.BusyCanceled")
+            .WithVersion("1.0.0")
+            .WithNewVersion("2.0.0")
+            .Build();
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions())
+        {
+            ElevationOverride = true,
+        };
+
+        for (int attempt = 0; attempt < PackageOperation.MaxWindowsInstallerBusyRetries; attempt++)
+            OperationAssert.HasVeredict(
+                await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []),
+                OperationVeredict.AutoRetry
+            );
+        Assert.True(operation.WaitsForWindowsInstallerBeforeNextAttempt);
+
+        operation.CompleteRun();
+
+        Assert.False(operation.WaitsForWindowsInstallerBeforeNextAttempt);
+        OperationAssert.HasVeredict(
+            await operation.ProbeProcessVeredict(unchecked((int)0x8A150102), []),
+            OperationVeredict.AutoRetry
+        );
+        Assert.True(operation.WaitsForWindowsInstallerBeforeNextAttempt);
+    }
+
+    [Theory]
+    [InlineData("Uninstall failed with exit code: 1618")]
+    [InlineData("Échec du programme de désinstallation avec le code de sortie : 1618")]
+    public void WinGetUninstallBlockedByAnotherInstallationRetriesWithoutElevating(string exitCodeLine)
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("EpicGames.EpicOnlineServices.Busy")
+            .WithVersion("4.2.1")
+            .Build();
+
+        var veredict = manager.OperationHelper.GetResult(
+            package,
+            OperationType.Uninstall,
+            ["Starting package uninstall...", exitCodeLine],
+            unchecked((int)0x8A150030)
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.AutoRetry);
+        Assert.NotEqual(true, package.OverridenOptions.RunAsAdministrator);
+    }
+
+    [Fact]
+    public void WinGetUninstallFailureForAnotherReasonStillRetriesElevated()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.UninstallNeedsAdmin")
+            .WithVersion("1.0.0")
+            .Build();
+
+        var veredict = manager.OperationHelper.GetResult(
+            package,
+            OperationType.Uninstall,
+            ["Uninstall failed with exit code: 1603", "Version 2.0.1618"],
+            unchecked((int)0x8A150030)
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.AutoRetry);
+        Assert.True(package.OverridenOptions.RunAsAdministrator);
+    }
+
+    [Fact]
+    public async Task WindowsInstallerWaitReturnsOnceTheLockStaysFree()
+    {
+        var probes = new Queue<bool?>([true, true, false, true, false, false]);
+        var delays = new List<TimeSpan>();
+
+        await RunWithWindowsInstallerLockStubs(
+            probes.Dequeue,
+            delays,
+            () => WindowsInstallerLock.WaitBeforeRetryAsync(CancellationToken.None)
+        );
+
+        Assert.Empty(probes);
+        Assert.Equal(WindowsInstallerLock.SettleDelay, delays[0]);
+        Assert.Equal(6, delays.Count);
+        Assert.All(delays.Skip(1), d => Assert.Equal(WindowsInstallerLock.PollInterval, d));
+    }
+
+    [Fact]
+    public async Task WindowsInstallerWaitGivesUpAfterTheMaximumWait()
+    {
+        var delays = new List<TimeSpan>();
+
+        await RunWithWindowsInstallerLockStubs(
+            () => true,
+            delays,
+            () => WindowsInstallerLock.WaitBeforeRetryAsync(CancellationToken.None)
+        );
+
+        TimeSpan polled = delays.Skip(1).Aggregate(TimeSpan.Zero, (sum, d) => sum + d);
+        Assert.Equal(WindowsInstallerLock.MaxWait, polled);
+    }
+
+    [Fact]
+    public async Task WindowsInstallerWaitFallsBackToAFixedDelayWhenTheLockCannotBeChecked()
+    {
+        var delays = new List<TimeSpan>();
+
+        await RunWithWindowsInstallerLockStubs(
+            () => null,
+            delays,
+            () => WindowsInstallerLock.WaitBeforeRetryAsync(CancellationToken.None)
+        );
+
+        Assert.Equal([WindowsInstallerLock.SettleDelay, WindowsInstallerLock.UnknownStateDelay], delays);
+    }
+
+    [Fact]
+    public async Task WindowsInstallerWaitStopsWhenCanceled()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        Func<bool?> originalProbe = WindowsInstallerLock.ProbeBusy;
+        try
+        {
+            WindowsInstallerLock.ProbeBusy = () => true;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => WindowsInstallerLock.WaitBeforeRetryAsync(cancellation.Token)
+            );
+        }
+        finally
+        {
+            WindowsInstallerLock.ProbeBusy = originalProbe;
+        }
+    }
+
+    private static async Task RunWithWindowsInstallerLockStubs(
+        Func<bool?> probe,
+        List<TimeSpan> delays,
+        Func<Task> body
+    )
+    {
+        Func<bool?> originalProbe = WindowsInstallerLock.ProbeBusy;
+        Func<TimeSpan, CancellationToken, Task> originalDelay = WindowsInstallerLock.Delay;
+        try
+        {
+            WindowsInstallerLock.ProbeBusy = probe;
+            WindowsInstallerLock.Delay = (delay, _) =>
+            {
+                delays.Add(delay);
+                return Task.CompletedTask;
+            };
+            await body();
+        }
+        finally
+        {
+            WindowsInstallerLock.ProbeBusy = originalProbe;
+            WindowsInstallerLock.Delay = originalDelay;
+        }
     }
 
     private static readonly WinGetPkgOperationHelper.PortableArpEntry FfmpegPortableEntry = new(
@@ -3927,6 +5409,295 @@ public sealed class WinGetManagerTests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(linksDirectory));
     }
 
+    [Fact]
+    public void WinGetRetriesAPerUserPortableUnelevatedOnceWhenItRefusesTheLinkElevation()
+    {
+        var manager = new WinGet();
+        var package = CreatePortablePackage(manager);
+        var veredicts = new List<OperationVeredict>();
+
+        WithPortableLinkSeams(
+            canElevate: true,
+            canCreateSymlinks: false,
+            () => WithProcessElevated(
+                false,
+                () =>
+                {
+                    manager.OperationHelper.ApplyElevationRequirements(package, new InstallOptions(), OperationType.Update);
+                    Assert.True(package.OverridenOptions.RunAsAdministrator);
+
+                    veredicts.Add(
+                        manager.OperationHelper.GetResult(package, OperationType.Update, [], unchecked((int)0x8A15007Du))
+                    );
+                    Assert.False(package.OverridenOptions.RunAsAdministrator);
+
+                    manager.OperationHelper.ApplyElevationRequirements(package, new InstallOptions(), OperationType.Update);
+                    veredicts.Add(
+                        manager.OperationHelper.GetResult(package, OperationType.Update, [], unchecked((int)0x8A15007Du))
+                    );
+                }
+            )
+        );
+
+        Assert.Equal([OperationVeredict.AutoRetry, OperationVeredict.Failure], veredicts);
+        Assert.False(package.OverridenOptions.RunAsAdministrator);
+        Assert.True(WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused);
+    }
+
+    [Theory]
+    [InlineData(0x8A150014u)]
+    [InlineData(0x8A150102u)]
+    public void WinGetStillRetriesAPerUserPortableUnelevatedAfterAnEarlierElevatedRetry(uint firstReturnCode)
+    {
+        var manager = new WinGet();
+        SetCliToolKind(manager, WinGetCliToolKind.SystemWinGet);
+        var package = CreatePortablePackage(manager);
+        NativePackageHandler.AddLocalIdentifier(package, @"ARP\User\X64\Gyan.FFmpeg");
+        var veredicts = new List<OperationVeredict>();
+
+        WithPortableLinkSeams(
+            canElevate: true,
+            canCreateSymlinks: false,
+            () => WithProcessElevated(
+                false,
+                () =>
+                {
+                    manager.OperationHelper.ApplyElevationRequirements(package, new InstallOptions(), OperationType.Update);
+                    veredicts.Add(
+                        manager.OperationHelper.GetResult(package, OperationType.Update, [], unchecked((int)firstReturnCode))
+                    );
+                    Assert.True(package.OverridenOptions.RunAsAdministrator);
+
+                    manager.OperationHelper.ApplyElevationRequirements(package, new InstallOptions(), OperationType.Update);
+                    veredicts.Add(
+                        manager.OperationHelper.GetResult(package, OperationType.Update, [], unchecked((int)0x8A15007Du))
+                    );
+                }
+            )
+        );
+
+        Assert.Equal([OperationVeredict.AutoRetry, OperationVeredict.AutoRetry], veredicts);
+        Assert.False(package.OverridenOptions.RunAsAdministrator);
+    }
+
+    [Fact]
+    public void WinGetDoesNotRetryAnElevationItDidNotForceForPortableLinks()
+    {
+        var manager = new WinGet();
+        var package = CreatePortablePackage(manager);
+        package.OverridenOptions.RunAsAdministrator = true;
+
+        var veredict = OperationVeredict.Success;
+        WithProcessElevated(
+            false,
+            () => veredict = manager.OperationHelper.GetResult(
+                package,
+                OperationType.Update,
+                [],
+                unchecked((int)0x8A15007Du)
+            )
+        );
+
+        Assert.Equal(OperationVeredict.Failure, veredict);
+        Assert.True(package.OverridenOptions.RunAsAdministrator);
+        Assert.False(WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused);
+    }
+
+    [Fact]
+    public void WinGetDoesNotRetryAMachineScopePortableUnelevated()
+    {
+        var manager = new WinGet();
+        var package = CreatePortablePackage(manager);
+        var machineEntry = FfmpegPortableEntry with { MachineScope = true };
+
+        var veredict = OperationVeredict.Success;
+        WithPortableLinkSeams(
+            canElevate: true,
+            canCreateSymlinks: false,
+            () => WithProcessElevated(
+                false,
+                () =>
+                {
+                    WinGetPkgOperationHelper.ApplyPortableLinkElevation(package, OperationType.Update, machineEntry);
+                    veredict = manager.OperationHelper.GetResult(
+                        package,
+                        OperationType.Update,
+                        [],
+                        unchecked((int)0x8A15007Du)
+                    );
+                }
+            )
+        );
+
+        Assert.Equal(OperationVeredict.Failure, veredict);
+        Assert.True(package.OverridenOptions.RunAsAdministrator);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, true)]
+    public void WinGetStopsElevatingPerUserPortablesForLinksOnceItRefusedTo(bool machineScope, bool? expected)
+    {
+        var package = CreatePortablePackage(new WinGet());
+        WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused = true;
+
+        WithPortableLinkSeams(
+            canElevate: true,
+            canCreateSymlinks: false,
+            () => WinGetPkgOperationHelper.ApplyPortableLinkElevation(
+                package,
+                OperationType.Update,
+                FfmpegPortableEntry with { MachineScope = machineScope }
+            )
+        );
+
+        Assert.Equal(expected, package.OverridenOptions.RunAsAdministrator);
+    }
+
+    [Fact]
+    public void WinGetFinishesAPerUserPortableUpdateUnelevatedAfterTheElevatedAttemptIsRefused()
+    {
+        if (CoreTools.IsAdministrator())
+            return;
+
+        var (status, output, elevator, cmd) = RunPortableUpdateAgainstARefusingElevator(new InstallOptions());
+
+        var launched = output.Where(line => line.StartsWith(" - FileName:", StringComparison.Ordinal)).ToList();
+        Assert.Equal(OperationStatus.Succeeded, status);
+        Assert.Equal(2, launched.Count);
+        Assert.Contains(elevator, launched[0]);
+        Assert.Contains(cmd, launched[1]);
+        Assert.DoesNotContain(elevator, launched[1]);
+        Assert.Contains(output, line => line.Contains("Retrying operation automatically"));
+        Assert.True(WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused);
+    }
+
+    [Fact]
+    public void WinGetDoesNotRetryAPerUserPortableUnelevatedWhenTheOperationItselfAsksForAdministratorRights()
+    {
+        if (CoreTools.IsAdministrator())
+            return;
+
+        var (status, output, elevator, _) = RunPortableUpdateAgainstARefusingElevator(
+            new InstallOptions { RunAsAdministrator = true }
+        );
+
+        var launched = output.Where(line => line.StartsWith(" - FileName:", StringComparison.Ordinal)).ToList();
+        Assert.Equal(OperationStatus.Failed, status);
+        Assert.Single(launched);
+        Assert.Contains(elevator, launched[0]);
+        Assert.DoesNotContain(output, line => line.Contains("Retrying operation automatically"));
+        Assert.True(WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused);
+    }
+
+    [Fact]
+    public void WinGetJudgesThePortableRetryOnTheOperationsOwnOptionsRatherThanTheSavedOnes()
+    {
+        var manager = new WinGet();
+        var package = CreatePortablePackage(manager);
+        var veredicts = new List<OperationVeredict>();
+
+        WithPortableLinkSeams(
+            canElevate: true,
+            canCreateSymlinks: false,
+            () => WithProcessElevated(
+                false,
+                () =>
+                {
+                    manager.OperationHelper.ApplyElevationRequirements(package, new InstallOptions(), OperationType.Update);
+                    veredicts.Add(
+                        manager.OperationHelper.GetResult(
+                            package,
+                            OperationType.Update,
+                            [],
+                            unchecked((int)0x8A15007Du),
+                            new InstallOptions { RunAsAdministrator = true }
+                        )
+                    );
+                }
+            )
+        );
+
+        Assert.Equal([OperationVeredict.Failure], veredicts);
+        Assert.True(package.OverridenOptions.RunAsAdministrator);
+        Assert.True(WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused);
+    }
+
+    private (OperationStatus Status, List<string> Output, string Elevator, string Cmd) RunPortableUpdateAgainstARefusingElevator(
+        InstallOptions options
+    )
+    {
+        string cmd = Path.Join(Environment.SystemDirectory, "cmd.exe");
+        var manager = new WinGet
+        {
+            Status = new ManagerStatus
+            {
+                Found = true,
+                ExecutablePath = cmd,
+                ExecutableCallArgs = "",
+                OperationCallArgs = ["/c", "exit", "0"],
+            },
+        };
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithName("RipGrep MSVC")
+            .WithId("BurntSushi.ripgrep.MSVC")
+            .WithVersion("15.2.0")
+            .WithNewVersion("16.0.0")
+            .Build();
+        string refusingElevator = FailingCommandScript.Create(
+            _testRoot,
+            unchecked((int)0x8A15007Du),
+            "The requested operation is not permitted from an administrator context on packages installed within the user scope."
+        );
+        _ = new DiscoverablePackagesLoader([]);
+        _ = new UpgradablePackagesLoader([]);
+        _ = new InstalledPackagesLoader([]);
+
+        string previousElevator = CoreData.ElevatorPath;
+        string previousElevatorArgs = CoreData.ElevatorArgs;
+        CoreData.ElevatorPath = refusingElevator;
+        CoreData.ElevatorArgs = "";
+        UpdatePackageOperation? operation = null;
+        try
+        {
+            WithPortableLinkSeams(
+                canElevate: true,
+                canCreateSymlinks: false,
+                () => WithProcessElevated(
+                    false,
+                    () =>
+                    {
+                        operation = new UpdatePackageOperation(package, options, IgnoreParallelInstalls: true);
+                        Assert.True(Task.Run(() => operation.MainThread()).Wait(TimeSpan.FromSeconds(60)));
+                    }
+                )
+            );
+        }
+        finally
+        {
+            CoreData.ElevatorPath = previousElevator;
+            CoreData.ElevatorArgs = previousElevatorArgs;
+            operation?.Dispose();
+        }
+
+        return (operation!.Status, operation.GetOutput().Select(line => line.Item1).ToList(), refusingElevator, cmd);
+    }
+
+    private static void WithProcessElevated(bool elevated, Action run)
+    {
+        Func<bool> previous = WinGetPkgOperationHelper.ProcessIsElevated;
+        WinGetPkgOperationHelper.ProcessIsElevated = () => elevated;
+        try
+        {
+            run();
+        }
+        finally
+        {
+            WinGetPkgOperationHelper.ProcessIsElevated = previous;
+        }
+    }
+
     private static Package CreatePortablePackage(WinGet manager) =>
         new PackageBuilder()
             .WithManager(manager)
@@ -4066,6 +5837,226 @@ public sealed class WinGetManagerTests : IDisposable
         Assert.Equal(defaultMessage, operation.Metadata.FailureMessage);
         Assert.False(operation.FailedBecauseApplicationRunning);
         Assert.False(PackageOperation.CanRetryClosingRunningApp(operation));
+        Assert.False(PackageOperation.CanIgnoreUpdatesAfterFailure(operation));
+    }
+
+    [Fact]
+    public void WinGetRecognisesOnlyTheUpgradeNotSupportedCode()
+    {
+        Assert.True(WinGetPkgOperationHelper.ReportedUpdateNotSupported(unchecked((int)0x8A150114)));
+        Assert.False(WinGetPkgOperationHelper.ReportedUpdateNotSupported(unchecked((int)0x8A150014)));
+        Assert.False(WinGetPkgOperationHelper.ReportedUpdateNotSupported(0));
+    }
+
+    [Fact]
+    public async Task WinGetUpdateNotSupportedExplainsTheFailureAndOffersToIgnoreUpdates()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.SelfUpdatingTool")
+            .WithName("MSYS2")
+            .WithVersion("20260611")
+            .WithNewVersion("20260927")
+            .Build();
+        using var operation = new VeredictProbingUpdateOperation(package, new InstallOptions());
+        string defaultMessage = operation.Metadata.FailureMessage;
+
+        var veredict = await operation.ProbeProcessVeredict(
+            unchecked((int)0x8A150114),
+            [
+                "Found MSYS2 [Contoso.SelfUpdatingTool] Version 20260927",
+                "The package cannot be upgraded using winget. Please use the method provided by the publisher for upgrading this package.",
+            ]
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.NotEqual(defaultMessage, operation.Metadata.FailureMessage);
+        Assert.Contains("MSYS2", operation.Metadata.FailureMessage);
+        Assert.False(operation.Metadata.FailureMessage.EndsWith('.'));
+        Assert.True(operation.FailedBecauseUpdateNotSupported);
+        Assert.True(PackageOperation.CanIgnoreUpdatesAfterFailure(operation));
+        Assert.False(PackageOperation.IsWorthRetryingInBulk(operation));
+        Assert.False(operation.FailedBecauseApplicationRunning);
+        Assert.True(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
+
+        veredict = await operation.ProbeProcessVeredict(26, []);
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.Equal(defaultMessage, operation.Metadata.FailureMessage);
+        Assert.False(PackageOperation.CanIgnoreUpdatesAfterFailure(operation));
+        Assert.True(PackageOperation.IsWorthRetryingInBulk(operation));
+    }
+
+    [Fact]
+    public void WinGetHidesARefusedUpdateOnlyUntilANewerVersionIsOffered()
+    {
+        var manager = new WinGet();
+        var refused = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.RefusedUpdate")
+            .WithVersion("20260611")
+            .WithNewVersion("20260927")
+            .Build();
+        var newer = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.RefusedUpdate")
+            .WithVersion("20260611")
+            .WithNewVersion("20261025")
+            .Build();
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(refused));
+
+        var veredict = manager.OperationHelper.GetResult(
+            refused,
+            OperationType.Update,
+            [],
+            unchecked((int)0x8A150114)
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.True(WinGetPkgOperationHelper.IsStuckUpgradeLoop(refused));
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(newer));
+    }
+
+    [Fact]
+    public void WinGetDoesNotHideAnythingWhenAnInstallIsRefused()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("Contoso.RefusedInstall")
+            .WithVersion("20260611")
+            .WithNewVersion("20260927")
+            .Build();
+
+        var veredict = manager.OperationHelper.GetResult(
+            package,
+            OperationType.Install,
+            [],
+            unchecked((int)0x8A150114)
+        );
+
+        OperationAssert.HasVeredict(veredict, OperationVeredict.Failure);
+        Assert.False(WinGetPkgOperationHelper.IsStuckUpgradeLoop(package));
+        Assert.Null(
+            manager.OperationHelper.GetFailureExplanation(package, OperationType.Install, [], unchecked((int)0x8A150114))
+        );
+        Assert.True(manager.OperationHelper.UpdateWasRefusedByPublisher([], unchecked((int)0x8A150114)));
+        Assert.False(manager.OperationHelper.UpdateWasRefusedByPublisher([], unchecked((int)0x8A150014)));
+    }
+
+    [Theory]
+    [InlineData(OperationType.Update, "could not be updated")]
+    [InlineData(OperationType.Uninstall, "could not be uninstalled")]
+    public void WinGetExplainsAMissingUninstaller(OperationType operation, string expected)
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("GanttProject.GanttProject")
+            .WithName("GanttProject")
+            .WithVersion("3.3.3323")
+            .WithNewVersion("3.3.3330")
+            .Build();
+        string[] output =
+        [
+            "Successfully verified installer hash",
+            "Starting package uninstall...",
+            "An unexpected error occurred while executing the command: ",
+            "0x800401f5 : Application not found",
+        ];
+
+        var explanation = manager.OperationHelper.GetFailureExplanation(
+            package,
+            operation,
+            output,
+            unchecked((int)0x800401F5)
+        );
+
+        Assert.NotNull(explanation);
+        Assert.Contains("GanttProject", explanation);
+        Assert.Contains(expected, explanation);
+        Assert.Contains("uninstaller could not be found", explanation);
+    }
+
+    [Fact]
+    public void WinGetDoesNotExplainAMissingUninstallerForAnInstall()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder().WithManager(manager).WithId("GanttProject.GanttProject").Build();
+
+        Assert.Null(
+            manager.OperationHelper.GetFailureExplanation(package, OperationType.Install, [], unchecked((int)0x800401F5))
+        );
+    }
+
+    [Fact]
+    public void WinGetExplainsAnElevatedChangeToAPerUserPackage()
+    {
+        var manager = new WinGet();
+        var package = new PackageBuilder()
+            .WithManager(manager)
+            .WithId("bootandy.dust")
+            .WithName("dust")
+            .WithVersion("1.2.7")
+            .WithNewVersion("1.2.8")
+            .Build();
+        int refused = unchecked((int)0x8A15007D);
+        Func<bool> previous = WinGetPkgOperationHelper.ProcessIsElevated;
+        try
+        {
+            WinGetPkgOperationHelper.ProcessIsElevated = () => false;
+
+            OperationAssert.HasVeredict(
+                manager.OperationHelper.GetResult(package, OperationType.Update, [], refused),
+                OperationVeredict.Failure
+            );
+            string? fromOption = manager.OperationHelper.GetFailureExplanation(
+                package,
+                OperationType.Update,
+                [],
+                refused,
+                new InstallOptions { RunAsAdministrator = true }
+            );
+            Assert.NotNull(fromOption);
+            Assert.Contains("dust", fromOption);
+            Assert.Contains("\"Run as admin\"", fromOption);
+
+            string? forced = manager.OperationHelper.GetFailureExplanation(
+                package,
+                OperationType.Update,
+                [],
+                refused,
+                new InstallOptions()
+            );
+            Assert.NotNull(forced);
+            Assert.DoesNotContain("\"Run as admin\"", forced);
+
+            WinGetPkgOperationHelper.ProcessIsElevated = () => true;
+            string? elevatedApp = manager.OperationHelper.GetFailureExplanation(
+                package,
+                OperationType.Update,
+                [],
+                refused,
+                new InstallOptions { RunAsAdministrator = true }
+            );
+            Assert.NotNull(elevatedApp);
+            Assert.Contains("regular user", elevatedApp);
+
+            Assert.Null(
+                manager.OperationHelper.GetFailureExplanation(
+                    package,
+                    OperationType.Update,
+                    [],
+                    unchecked((int)0x8A150056),
+                    new InstallOptions { RunAsAdministrator = true }
+                )
+            );
+        }
+        finally
+        {
+            WinGetPkgOperationHelper.ProcessIsElevated = previous;
+        }
     }
 
     [Fact]
@@ -4174,6 +6165,8 @@ public sealed class WinGetManagerTests : IDisposable
 
         public Task<OperationVeredict> ProbeProcessVeredict(int returnCode, List<string> output)
             => GetProcessVeredict(returnCode, output);
+
+        public void CompleteRun() => OnRunCompleted();
     }
 
     private static void SetCliToolKind(WinGet manager, WinGetCliToolKind kind)
@@ -4184,9 +6177,19 @@ public sealed class WinGetManagerTests : IDisposable
             .Invoke(manager, [kind]);
     }
 
+    private sealed class FixedVersionsWinGet(IReadOnlyList<string> versions) : WinGet
+    {
+        protected override IReadOnlyList<string> ListVersionsForUpdateSelection(
+            IPackage update,
+            bool includePreReleases
+        ) => versions;
+    }
+
     private sealed class TestableWinGet : WinGet
     {
         public IReadOnlyList<Package> InvokeGetInstalledPackages() => base.GetInstalledPackages_UnSafe();
+
+        public IReadOnlyList<Package> InvokeGetAvailableUpdates() => base.GetAvailableUpdates_UnSafe();
     }
 
     private static IManagerSource GetExpectedSource(WinGet manager, LocalSourceKind expectedSourceKind) =>

@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using UniGetUI.Avalonia.Models;
+using UniGetUI.Avalonia.ViewModels.Pages;
 using UniGetUI.Avalonia.Views;
 using UniGetUI.Avalonia.Views.DialogPages;
 using UniGetUI.Core.Data;
@@ -9,6 +10,7 @@ using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.SettingsEngine.SecureSettings;
 using UniGetUI.Core.Tools;
 using UniGetUI.Interface;
+using UniGetUI.Interface.AgentRegistration;
 using UniGetUI.Interface.Telemetry;
 using UniGetUI.PackageEngine;
 using UniGetUI.PackageEngine.Classes.Manager.Classes;
@@ -33,6 +35,7 @@ internal static class AvaloniaBootstrapper
     // package raises the event, but only one dialog should be visible at a time.
     private static bool _brokerUnavailableDialogActive;
     private static IpcServer? _ipcApi;
+    private static AgentRegistrationClient? _agentRegistration;
 
     public static async Task InitializeAsync()
     {
@@ -143,6 +146,7 @@ internal static class AvaloniaBootstrapper
                 CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted,
                 TaskScheduler.Default);
+        StartAgentRegistration();
         TelemetryHandler.Configure(
             Secrets.GetOpenSearchUsername(),
             Secrets.GetOpenSearchPassword());
@@ -180,6 +184,7 @@ internal static class AvaloniaBootstrapper
                 CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted,
                 TaskScheduler.Default);
+        _ = Task.Run(LinuxDesktopEntry.EnsureForCurrentProcess);
         _ = Task.Run(IconDatabase.Instance.LoadFromCacheAsync)
             .ContinueWith(
                 t => Logger.Error(t.Exception!),
@@ -226,7 +231,11 @@ internal static class AvaloniaBootstrapper
             _ipcApi.QuitAppHandler = () =>
                 Dispatcher.UIThread.InvokeAsync(QuitApp).GetAwaiter().GetResult();
             _ipcApi.ShowPackageHandler = request =>
-                Dispatcher.UIThread.InvokeAsync(() => ShowPackage(request)).GetAwaiter().GetResult();
+            {
+                PEInterface.WhenManagersLoaded.GetAwaiter().GetResult();
+                IPackage package = IpcPackageApi.ResolvePackage(request);
+                return Dispatcher.UIThread.InvokeAsync(() => ShowPackage(package)).GetAwaiter().GetResult();
+            };
 
             _ipcApi.UpdateAllHandler = managerName =>
                 Dispatcher.UIThread.InvokeAsync(() => managerName is null
@@ -242,8 +251,34 @@ internal static class AvaloniaBootstrapper
         }
     }
 
-    public static async Task StopIpcApiAsync()
+    private static void StartAgentRegistration()
     {
+        try
+        {
+            // Registration is for the signed-in user's own process; it never runs elevated.
+            if (!OperatingSystem.IsWindows() || CoreTools.IsAdministrator())
+                return;
+
+            _agentRegistration = AgentRegistrationClient.CreateDefault();
+            _agentRegistration?.Start();
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Could not start Devolutions Agent registration:");
+            Logger.Error(ex);
+        }
+    }
+
+    /// <summary>Stops the Devolutions Agent registration and the IPC API.</summary>
+    public static async Task StopBackgroundServicesAsync()
+    {
+        AgentRegistrationClient? agentRegistration = _agentRegistration;
+        _agentRegistration = null;
+        if (agentRegistration is not null)
+        {
+            await agentRegistration.StopAsync().ConfigureAwait(false);
+        }
+
         if (_ipcApi is null)
         {
             return;
@@ -357,15 +392,31 @@ internal static class AvaloniaBootstrapper
         return IpcCommandResult.Success("navigate-app");
     }
 
-    private static IpcCommandResult ShowPackage(IpcPackageActionRequest request)
+    private static IpcCommandResult ShowPackage(IPackage package)
     {
         MainWindow window = MainWindow.Instance
             ?? throw new InvalidOperationException("The application window is not available.");
-        IPackage package = IpcPackageApi.ResolvePackage(request);
         window.ShowFromTray();
-        _ = new PackageDetailsWindow(
-            package, OperationType.Install, TEL_InstallReferral.DIRECT_SEARCH).ShowDialog(window);
+        _ = ShowPackageDetailsAsync(package, window);
         return IpcCommandResult.Success("show-package");
+    }
+
+    private static async Task ShowPackageDetailsAsync(IPackage package, MainWindow window)
+    {
+        try
+        {
+            var dialog = new PackageDetailsWindow(
+                package, OperationType.Install, TEL_InstallReferral.DIRECT_SEARCH);
+            await dialog.ShowDialog(window);
+
+            if (dialog.ShouldProceedWithOperation)
+                await PackagesPageViewModel.LaunchInstall([package]);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"Could not show or install the package {package.Id} requested through IPC");
+            Logger.Error(ex);
+        }
     }
 
     private static IpcCommandResult QuitApp()

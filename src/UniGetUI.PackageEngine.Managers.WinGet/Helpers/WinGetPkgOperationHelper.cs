@@ -28,9 +28,9 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
         return $"--id {Selector(package.Id.TrimEnd('…'), "identifier")}";
     }
 
-    private static string GetSelectorPiece(IPackage package)
+    private static string GetSelectorPiece(IPackage package, OperationType operation)
     {
-        if (GetSelectedLocalIdentifier(package) is { } localIdentifier)
+        if (operation is not OperationType.Install && GetSelectedLocalIdentifier(package) is { } localIdentifier)
             return $"--id {Selector(localIdentifier, "local identifier")} --exact";
 
         return GetIdNamePiece(package);
@@ -42,7 +42,7 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
     private static bool DropsArchAndScope(IPackage package, OperationType? operation = null) =>
         package.OverridenOptions.WinGet_DropArchAndScope
         || (package.RequiresReinstallToUpdate && operation is not OperationType.Uninstall)
-        || GetSelectedLocalIdentifier(package) is not null;
+        || (operation is not OperationType.Install && GetSelectedLocalIdentifier(package) is not null);
 
     private static bool OperationIsBrokered(IPackage package) =>
         Settings.Get(Settings.K.UseAgentBroker) && !package.Source.IsVirtualManager;
@@ -102,10 +102,11 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
     internal static string? GetEffectiveArchitecture(
         IPackage package,
         InstallOptions options,
-        bool forUpdate = false
+        bool forUpdate = false,
+        OperationType? operation = null
     )
     {
-        if (DropsArchAndScope(package))
+        if (DropsArchAndScope(package, operation))
             return null;
 
         string architecture =
@@ -149,7 +150,7 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             },
         ];
 
-        parameters.AddRange(GetSelectorPiece(package).Split(" "));
+        parameters.AddRange(GetSelectorPiece(package, operation).Split(" "));
         if (!package.Source.IsVirtualManager)
         {
             parameters.AddRange(["--source", package.Source.Name]);
@@ -242,7 +243,7 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             if (options.SkipHashCheck)
                 parameters.Add("--ignore-security-hash");
 
-            if (GetEffectiveArchitecture(package, options) is { } architecture)
+            if (GetEffectiveArchitecture(package, options, operation: operation) is { } architecture)
             {
                 parameters.AddRange(["--architecture", architecture]);
             }
@@ -253,8 +254,8 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                     package,
                     new PendingInstallerTrust(
                         GetRequestedVersion(package, options, operation),
-                        GetEffectiveScope(package, options),
-                        GetEffectiveArchitecture(package, options)
+                        GetEffectiveScope(package, options, operation),
+                        GetEffectiveArchitecture(package, options, operation: operation)
                     )
                 );
             }
@@ -302,6 +303,192 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
         }
     }
 
+    internal readonly record struct CustomInstallSelectors(
+        IReadOnlyList<string> Unsupported,
+        string? Version,
+        string? Scope,
+        string? Architecture
+    );
+
+    internal static IReadOnlyList<string> SplitWindowsArguments(string commandLine)
+    {
+        List<string> arguments = [];
+        var current = new System.Text.StringBuilder();
+        bool inQuotes = false;
+        bool hasArgument = false;
+        for (int i = 0; i < commandLine.Length; i++)
+        {
+            char c = commandLine[i];
+            if (c == '\\')
+            {
+                int backslashes = 0;
+                while (i < commandLine.Length && commandLine[i] == '\\')
+                {
+                    backslashes++;
+                    i++;
+                }
+
+                if (i < commandLine.Length && commandLine[i] == '"')
+                {
+                    current.Append('\\', backslashes / 2);
+                    if (backslashes % 2 == 1)
+                        current.Append('"');
+                    else
+                        inQuotes = !inQuotes;
+                }
+                else
+                {
+                    current.Append('\\', backslashes);
+                    i--;
+                }
+
+                hasArgument = true;
+            }
+            else if (c == '"')
+            {
+                if (inQuotes && i + 1 < commandLine.Length && commandLine[i + 1] == '"')
+                {
+                    current.Append('"');
+                    i++;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                }
+
+                hasArgument = true;
+            }
+            else if (char.IsWhiteSpace(c) && !inQuotes)
+            {
+                if (hasArgument)
+                    arguments.Add(current.ToString());
+                current.Clear();
+                hasArgument = false;
+            }
+            else
+            {
+                current.Append(c);
+                hasArgument = true;
+            }
+        }
+
+        if (hasArgument)
+            arguments.Add(current.ToString());
+        return arguments;
+    }
+
+    internal static CustomInstallSelectors ReadCustomInstallSelectors(IReadOnlyList<string> customArguments)
+    {
+        IReadOnlyList<string> arguments = SplitWindowsArguments(string.Join(' ', customArguments));
+        List<string> unsupported = [];
+        string? version = null;
+        string? scope = null;
+        string? architecture = null;
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            string argument = arguments[i].Trim();
+            if (!argument.StartsWith('-'))
+                continue;
+
+            int separator = argument.IndexOf('=');
+            string name = (separator > 0 ? argument[..separator] : argument).ToLowerInvariant();
+            string? value = separator > 0 ? argument[(separator + 1)..] : null;
+            switch (name)
+            {
+                case "--version" or "-v":
+                    version = value ?? (i + 1 < arguments.Count ? arguments[++i] : "");
+                    break;
+                case "--scope":
+                    scope = value ?? (i + 1 < arguments.Count ? arguments[++i] : "");
+                    break;
+                case "--architecture" or "-a":
+                    architecture = value ?? (i + 1 < arguments.Count ? arguments[++i] : "");
+                    break;
+                case "--id" or "--name" or "--moniker" or "--query" or "-q" or "--source" or "-s" or "--manifest" or "-m"
+                    or "--installer-type" or "--locale":
+                    unsupported.Add(name);
+                    break;
+            }
+        }
+
+        return new CustomInstallSelectors(unsupported, version, scope, architecture);
+    }
+
+    internal readonly record struct ReinstallTarget(
+        IReadOnlyList<string> Conflicts,
+        string Version,
+        string? Scope,
+        string? Architecture
+    );
+
+    internal static ReinstallTarget ResolveReinstallTarget(
+        InstallOptions options,
+        string? scope,
+        string? architecture
+    )
+    {
+        var custom = ReadCustomInstallSelectors(options.CustomParameters_Install);
+        List<string> conflicts = [.. custom.Unsupported];
+        if (custom.Version is not null && (options.Version.Length > 0 || string.IsNullOrWhiteSpace(custom.Version)))
+            conflicts.Add("--version");
+        string? customScope = custom.Scope?.ToLowerInvariant();
+        string? customArchitecture = custom.Architecture?.ToLowerInvariant();
+        if (customScope is not null && (scope is not null || customScope is not (PackageScope.Machine or PackageScope.User)))
+            conflicts.Add("--scope");
+        if (customArchitecture is not null && (architecture is not null || NativePackageHandler.ToProcessorArchitecture(customArchitecture) is null))
+            conflicts.Add("--architecture");
+
+        return new ReinstallTarget(
+            conflicts,
+            custom.Version ?? options.Version,
+            customScope ?? scope,
+            customArchitecture ?? architecture
+        );
+    }
+
+    public override string? GetReinstallRefusal(IPackage package, InstallOptions options)
+    {
+        if (!NativePackageHandler.CanCheckInstallTargets)
+            return null;
+
+        var target = ResolveReinstallTarget(
+            options,
+            GetEffectiveScope(package, options, OperationType.Install),
+            GetEffectiveArchitecture(package, options, operation: OperationType.Install)
+        );
+        if (target.Conflicts.Count > 0)
+            return CoreTools.Translate(
+                "{0} was not uninstalled: its custom install parameters ({1}) change which package or installer would be installed again, which UniGetUI cannot check beforehand. Remove them, or uninstall and install it separately.",
+                package.Name,
+                string.Join(", ", target.Conflicts)
+            );
+
+        string version = target.Version;
+        bool? installable = NativePackageHandler.CanInstallExactVersion(
+            package,
+            version,
+            target.Scope,
+            target.Architecture
+        );
+        if (installable is not false)
+            return null;
+
+        return version.Length > 0
+            ? CoreTools.Translate(
+                "{0} was not uninstalled: version {1} of {2} could not be found on {3}, so it could not have been installed again afterwards. Reload the package list.",
+                package.Name,
+                version,
+                package.Id,
+                package.Source.Name
+            )
+            : CoreTools.Translate(
+                "{0} was not uninstalled: {1} could not be found on {2}, so it could not have been installed again afterwards. Reload the package list.",
+                package.Name,
+                package.Id,
+                package.Source.Name
+            );
+    }
+
     public override void ApplyElevationRequirements(
         IPackage package,
         InstallOptions options,
@@ -343,12 +530,23 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             )
                 return;
 
+            if (ElevatedPerUserPortablesRefused && !portableEntry!.MachineScope)
+            {
+                Logger.Info(
+                    $"WinGet portable package {package.Id} has command aliases in the WinGet Links folder, but "
+                        + "WinGet refuses to change per-user portable packages with administrator rights; "
+                        + "not forcing them"
+                );
+                return;
+            }
+
             Logger.Info(
                 $"WinGet portable package {package.Id} has command aliases in the WinGet Links folder, which "
                     + "this process cannot recreate without elevation; forcing administrator rights so the "
                     + "aliases are kept"
             );
             package.OverridenOptions.RunAsAdministrator = true;
+            _portableLinkElevations.AddOrUpdate(package, portableEntry!);
         }
         catch (Exception ex)
         {
@@ -369,20 +567,8 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                 options,
                 operation
             );
-            if (
-                installOptions?.ElevationRequirement
-                is ElevationRequirement.ElevationRequired
-                    or ElevationRequirement.ElevatesSelf
-            )
-            {
-                Logger.Info(
-                    $"WinGet package {package.Id} requires elevation, forcing administrator rights..."
-                );
-                package.OverridenOptions.RunAsAdministrator = true;
-            }
-            else if (
-                installOptions?.ElevationRequirement is ElevationRequirement.ElevationProhibited
-            )
+            ElevationRequirement? requirement = installOptions?.ElevationRequirement;
+            if (requirement is ElevationRequirement.ElevationProhibited)
             {
                 if (CoreTools.IsAdministrator())
                     throw new OperationPreconditionException(
@@ -409,11 +595,21 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                 package.OverridenOptions.RunAsAdministrator = false;
             }
             else if (
-                installOptions?.Scope is PackageInstallerScope.System /* or PackageInstallerScope.Unknown*/
+                PreElevatesInstaller(
+                    requirement,
+                    installOptions?.Scope,
+                    GetPreElevationTargetScope(
+                        GetEffectiveScope(package, options, operation),
+                        operation,
+                        () => NativePackageHandler.GetInstalledScope(package)
+                    )
+                )
             )
             {
                 Logger.Info(
-                    $"WinGet package {package.Id} is installed on a system-wide scope, forcing administrator rights..."
+                    requirement is ElevationRequirement.ElevationRequired or ElevationRequirement.ElevatesSelf
+                        ? $"WinGet package {package.Id} requires elevation, forcing administrator rights..."
+                        : $"WinGet package {package.Id} is installed on a system-wide scope, forcing administrator rights..."
                 );
                 package.OverridenOptions.RunAsAdministrator = true;
             }
@@ -428,17 +624,108 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
         }
     }
 
+    internal static bool PreElevatesInstaller(
+        ElevationRequirement? requirement,
+        PackageInstallerScope? installerScope,
+        string? targetScope
+    ) =>
+        requirement is ElevationRequirement.ElevationRequired
+        || (
+            requirement is not ElevationRequirement.ElevationProhibited
+            && targetScope is not PackageScope.User
+            && (
+                requirement is ElevationRequirement.ElevatesSelf
+                || installerScope is PackageInstallerScope.System /* or PackageInstallerScope.Unknown*/
+            )
+        );
+
+    internal static string? GetPreElevationTargetScope(
+        string? effectiveScope,
+        OperationType operation,
+        Func<string?> installedScope
+    )
+    {
+        if (effectiveScope is not null || operation is OperationType.Install)
+            return effectiveScope;
+
+        return installedScope()?.Trim().ToLowerInvariant() switch
+        {
+            "user" => PackageScope.User,
+            "system" or "machine" => PackageScope.Machine,
+            _ => null,
+        };
+    }
+
     protected override OperationVeredict _getOperationResult(
         IPackage package,
         OperationType operation,
         IReadOnlyList<string> processOutput,
         int returnCode
+    ) => GetWinGetOperationResult(package, operation, processOutput, returnCode, null);
+
+    protected override OperationVeredict _getOperationResult(
+        IPackage package,
+        OperationType operation,
+        IReadOnlyList<string> processOutput,
+        int returnCode,
+        InstallOptions? options
+    ) => GetWinGetOperationResult(package, operation, processOutput, returnCode, options);
+
+    private OperationVeredict GetWinGetOperationResult(
+        IPackage package,
+        OperationType operation,
+        IReadOnlyList<string> processOutput,
+        int returnCode,
+        InstallOptions? operationOptions
+    )
+    {
+        OperationVeredict veredict = GetWinGetOperationVeredict(
+            package,
+            operation,
+            processOutput,
+            returnCode,
+            operationOptions
+        );
+        if (veredict is not OperationVeredict.AutoRetry || package.OverridenOptions.RunAsAdministrator is not true)
+            _portableLinkElevations.Remove(package);
+        return veredict;
+    }
+
+    private OperationVeredict GetWinGetOperationVeredict(
+        IPackage package,
+        OperationType operation,
+        IReadOnlyList<string> processOutput,
+        int returnCode,
+        InstallOptions? operationOptions
     )
     {
         // See https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md for reference
         uint uintCode = (uint)returnCode;
         _pendingInstallerTrust.TryGetValue(package, out PendingInstallerTrust? pendingTrust);
         _pendingInstallerTrust.Remove(package);
+        _unconfirmedUpgradeLookups.Remove(package);
+        _portableLinkElevations.TryGetValue(package, out PortableArpEntry? linkElevatedEntry);
+
+        if (
+            ReportedElevatedPerUserOperation(returnCode)
+            && linkElevatedEntry is { MachineScope: false }
+            && package.OverridenOptions.RunAsAdministrator is true
+        )
+        {
+            ElevatedPerUserPortablesRefused = true;
+            if (
+                !ProcessIsElevated()
+                && !(operationOptions ?? InstallOptionsFactory.LoadApplicable(package)).RunAsAdministrator
+            )
+            {
+                Logger.Warn(
+                    $"WinGet refuses to change the per-user portable package {package.Id} with administrator rights; "
+                        + "retrying without them, so its command aliases may be replaced by a PATH entry"
+                );
+                package.OverridenOptions.RunAsAdministrator = false;
+                return OperationVeredict.AutoRetry;
+            }
+        }
 
         if (uintCode is 0x8A150109 or 0x8A15010B)
         {
@@ -457,6 +744,11 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             return OperationVeredict.Canceled;
         }
 
+        if (ReportedWindowsInstallerBusy(processOutput, returnCode))
+        {
+            return OperationVeredict.AutoRetry;
+        }
+
         if (
             operation is OperationType.Uninstall
             && uintCode is 0x8A150017
@@ -469,6 +761,19 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
 
         if (ReportedInstallerHashMismatch(returnCode))
         {
+            return OperationVeredict.Failure;
+        }
+
+        if (ReportedUpdateNotSupported(returnCode))
+        {
+            if (operation is OperationType.Update)
+            {
+                Logger.Warn(
+                    $"WinGet refuses to update {package.Id}: its manifest says it must be updated another way; "
+                    + $"hiding the update to {package.NewVersionString} until a newer version is available"
+                );
+                SuppressPhantomUpgrade(package);
+            }
             return OperationVeredict.Failure;
         }
 
@@ -494,7 +799,14 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             }
 
             if (operation is OperationType.Update && !ReportedDifferentInstallTechnology(processOutput))
-                SuppressPhantomUpgrade(package);
+            {
+                if (!ReportedNoUpgradeCandidate(processOutput, returnCode))
+                    SuppressPhantomUpgrade(package);
+                else if (RecheckUpgrade(package) is UpgradeRecheck.NotOffered)
+                    SuppressPhantomUpgrade(package);
+                else
+                    _unconfirmedUpgradeLookups.AddOrUpdate(package, new object());
+            }
 
             Logger.Warn(
                 $"Update for {package.Id} is not applicable to this system, even without scope/architecture constraints"
@@ -746,8 +1058,94 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
             )
         );
 
+    internal static bool ReportedUpdateNotSupported(int returnCode) =>
+        (uint)returnCode is 0x8A150114;
+
+    public override bool UpdateWasRefusedByPublisher(IReadOnlyList<string> processOutput, int returnCode) =>
+        ReportedUpdateNotSupported(returnCode);
+
+    public override string? GetFailureExplanation(
+        IPackage package,
+        OperationType operation,
+        IReadOnlyList<string> processOutput,
+        int returnCode,
+        InstallOptions? options = null
+    )
+    {
+        if (ReportedElevatedPerUserOperation(returnCode))
+        {
+            var placeholders = new Dictionary<string, object?> { { "package", package.Name } };
+            if (ProcessIsElevated())
+                return CoreTools.Translate(
+                    "WinGet refuses to change {package} from an elevated process because it is a per-user package. Run UniGetUI as a regular user, then try again",
+                    placeholders
+                );
+
+            return options?.RunAsAdministrator is true
+                ? CoreTools.Translate(
+                    "WinGet refuses to change {package} with administrator rights because it is a per-user package. Turn off \"Run as admin\" in its installation options, then try again",
+                    placeholders
+                )
+                : CoreTools.Translate(
+                    "WinGet refuses to change {package} with administrator rights because it is a per-user package",
+                    placeholders
+                );
+        }
+
+        if (ReportedWindowsInstallerBusy(processOutput, returnCode))
+            return CoreTools.Translate(
+                "Another installation was still in progress, so {package} could not be changed. Wait for it to finish, then try again",
+                new Dictionary<string, object?> { { "package", package.Name } }
+            );
+
+        if (ReportedUninstallerNotFound(returnCode))
+        {
+            if (operation is OperationType.Update)
+                return CoreTools.Translate(
+                    "{package} could not be updated because WinGet had to uninstall the installed version first, and its uninstaller could not be found. That version may already have been removed, leaving an outdated entry in Apps & Features",
+                    new Dictionary<string, object?> { { "package", package.Name } }
+                );
+            if (operation is OperationType.Uninstall)
+                return CoreTools.Translate(
+                    "{package} could not be uninstalled because its uninstaller could not be found. It may already have been removed, leaving an outdated entry in Apps & Features",
+                    new Dictionary<string, object?> { { "package", package.Name } }
+                );
+        }
+
+        return operation is OperationType.Update && ReportedUpdateNotSupported(returnCode)
+            ? CoreTools.Translate(
+                "WinGet cannot update {package}. Its publisher requires updating it another way, for example from within the app itself",
+                new Dictionary<string, object?> { { "package", package.Name } }
+            )
+            : null;
+    }
+
+    internal static bool ReportedUninstallerNotFound(int returnCode) =>
+        (uint)returnCode is 0x800401F5;
+
     internal static bool ReportedApplicationCurrentlyRunning(int returnCode) =>
         (uint)returnCode is 0x8A150101 or 0x8A150103 or 0x8A150111;
+
+    private const int ErrorInstallAlreadyRunning = 1618;
+
+    internal static bool ReportedWindowsInstallerBusy(IReadOnlyList<string> processOutput, int returnCode) =>
+        (uint)returnCode is 0x8A150102
+        || returnCode is ErrorInstallAlreadyRunning
+        || ((uint)returnCode is 0x8A150030 && processOutput.Any(EndsWithInstallerExitCode1618));
+
+    private static bool EndsWithInstallerExitCode1618(string line)
+    {
+        ReadOnlySpan<char> trimmed = line.AsSpan().TrimEnd();
+        if (!trimmed.EndsWith("1618", StringComparison.Ordinal))
+            return false;
+        ReadOnlySpan<char> before = trimmed[..^4].TrimEnd();
+        return before.Length > 0 && before[^1] is ':' or '：';
+    }
+
+    internal static bool ReportedElevatedPerUserOperation(int returnCode) =>
+        (uint)returnCode is 0x8A15007D;
+
+    internal static Func<bool> ProcessIsElevated { get; set; } = CoreTools.IsAdministrator;
 
     internal bool ReportedUpdateNotApplicable(
         IReadOnlyList<string> processOutput,
@@ -762,6 +1160,87 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
                 line.Contains("No applicable installer found", StringComparison.OrdinalIgnoreCase)
                 || line.Contains("No applicable upgrade found", StringComparison.OrdinalIgnoreCase)
             );
+    }
+
+    internal static bool ReportedNoUpgradeCandidate(IReadOnlyList<string> processOutput, int returnCode) =>
+        (uint)returnCode is not 0x8A15002B
+        && processOutput.Any(line =>
+            line.Contains("No applicable upgrade found", StringComparison.OrdinalIgnoreCase)
+        );
+
+    internal enum UpgradeRecheck
+    {
+        StillOffered,
+        SourceUnreadable,
+        NotOffered,
+    }
+
+    internal static Func<ListQuery, ListResponse> ListUpgrades { get; set; } = ListUpgradesWithRepository;
+
+    private static readonly ConditionalWeakTable<IPackage, object> _unconfirmedUpgradeLookups = new();
+
+    internal static bool ReportedUnconfirmedUpgradeLookup(IPackage package) =>
+        _unconfirmedUpgradeLookups.TryGetValue(package, out _);
+
+    private static ListResponse ListUpgradesWithRepository(ListQuery query)
+    {
+        using Repository repository = Repository.Open(PingetPackageDetailsProvider.CreateRepositoryOptions());
+        return repository.List(query);
+    }
+
+    internal static ListQuery CreateUpgradeRecheckQuery(IPackage package)
+    {
+        PackageQuery selector = PingetPackageDetailsProvider.CreateQuery(package);
+        string? localIdentifier = GetSelectedLocalIdentifier(package);
+        return new ListQuery
+        {
+            Id = localIdentifier ?? selector.Id,
+            Name = localIdentifier is null ? selector.Name : null,
+            Exact = localIdentifier is not null || selector.Exact,
+            Source = selector.Source,
+            InstallScope = GetEffectiveScope(
+                package,
+                InstallOptionsFactory.LoadApplicable(package),
+                OperationType.Update
+            ),
+            UpgradeOnly = true,
+            IncludeUnknown = true,
+            IncludePinned = true,
+        };
+    }
+
+    internal static UpgradeRecheck RecheckUpgrade(IPackage package)
+    {
+        try
+        {
+            ListResponse response = ListUpgrades(CreateUpgradeRecheckQuery(package));
+            if (response.Matches.Any(match => !string.IsNullOrEmpty(match.AvailableVersion)))
+            {
+                Logger.Warn(
+                    $"Pinget found no upgrade for {package.Id}, but a second lookup still offers one; "
+                    + "treating the failure as transient and keeping the update listed (issue #5744)"
+                );
+                return UpgradeRecheck.StillOffered;
+            }
+
+            if (response.Warnings.Count > 0)
+            {
+                Logger.Warn(
+                    $"Pinget found no upgrade for {package.Id} and its sources could not be fully read "
+                    + $"({string.Join("; ", response.Warnings)}); keeping the update listed (issue #5744)"
+                );
+                return UpgradeRecheck.SourceUnreadable;
+            }
+
+            return UpgradeRecheck.NotOffered;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn(
+                $"Could not check again whether {package.Id} has an upgrade: {ex.Message}; keeping the update listed (issue #5744)"
+            );
+            return UpgradeRecheck.SourceUnreadable;
+        }
     }
 
     public static void SuppressPhantomUpgrade(IPackage package)
@@ -912,6 +1391,10 @@ internal sealed class WinGetPkgOperationHelper : BasePkgOperationHelper
     internal static Func<string, bool> CanCreateSymlinksIn { get; set; } = ProbeSymlinkCreation;
 
     internal static Func<bool> CanElevateAsCurrentAccount { get; set; } = TokenElevation.CanElevateAsCurrentAccount;
+
+    internal static bool ElevatedPerUserPortablesRefused { get; set; }
+
+    private static readonly ConditionalWeakTable<IPackage, PortableArpEntry> _portableLinkElevations = new();
 
     private static IEnumerable<string> PortableLinksDirectories(bool machineScope)
     {

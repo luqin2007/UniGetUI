@@ -128,7 +128,7 @@ internal static class TuiBundleService
         }
 
         foreach (var raw in bundle.incompatible_packages)
-            packages.Add(new InvalidImportedPackage(raw, NullSource.Instance));
+            packages.Add(new InvalidImportedPackage(raw, InvalidImportedPackage.ResolveSource(raw, TuiEngine.Managers)));
 
         BundleImportFilter.LogReport(report, "TUI bundle import");
         if (!report.IsEmpty && !await acknowledge(report))
@@ -202,16 +202,21 @@ internal static class TuiBundleService
     public static async Task<int> InstallAsync(IReadOnlyList<IPackage> packages, bool? elevated = null,
         bool? interactive = null, bool? skipHash = null)
     {
-        var toInstall = new List<IPackage>();
+        int started = 0;
         foreach (var package in packages)
         {
             if (package is ImportedPackage imported)
-                toInstall.Add(await imported.RegisterAndGetPackageAsync());
+            {
+                var registered = await imported.RegisterAndGetPackageAsync();
+                var options = await imported.LoadOptionsForInstallationAsync(
+                    registered, elevated, interactive, skipHash);
+                if (TuiPackageActions.StartInstall(registered, options)) started++;
+            }
             else
                 Logger.Warn($"Skipping incompatible bundle package Id={package.Id}");
         }
 
-        return await TuiPackageActions.InstallAsync(toInstall, elevated, interactive, skipHash);
+        return started;
     }
 
     public static IPackage DeserializePackage(SerializablePackage raw)
@@ -230,7 +235,10 @@ internal static class TuiBundleService
         }
 
         if (manager is null || source is null)
-            return new InvalidImportedPackage(raw.GetInvalidEquivalent(), NullSource.Instance);
+        {
+            var invalid = raw.GetInvalidEquivalent();
+            return new InvalidImportedPackage(invalid, InvalidImportedPackage.ResolveSource(invalid, TuiEngine.Managers));
+        }
 
         return new ImportedPackage(raw, manager, source);
     }
@@ -238,46 +246,20 @@ internal static class TuiBundleService
     /// <summary>Writes a PowerShell script that installs the bundle's packages outside UniGetUI.</summary>
     public static async Task<int> CreateInstallScriptAsync(string path)
     {
-        var names = new List<string>();
-        var commands = new List<string>();
-        bool forceKill = Settings.Get(Settings.K.KillProcessesThatRefuseToDie);
-        foreach (var p in PackageBundlesLoader.Instance.Packages)
-        {
-            if (p is not ImportedPackage pkg) continue;
-            IReadOnlyList<string> param;
-            try
-            {
-                var exported = pkg.installation_options.Copy();
-                exported.CustomInstallLocation = InstallOptionsFactory.ExpandPackagePlaceholders(exported.CustomInstallLocation, pkg);
-                param = pkg.Manager.OperationHelper.GetStandaloneParameters(pkg, exported, OperationType.Install);
-            }
-            catch (InvalidOperationException ex)
-            {
-                Logger.Warn($"Skipping {pkg.Id} in the exported script: {ex.Message}");
-                continue;
-            }
-
-            names.Add(pkg.Name + " from " + pkg.Manager.DisplayName);
-            foreach (var process in pkg.installation_options.KillBeforeOperation)
-            {
-                if (!CoreTools.IsSafeProcessImageName(process)) continue;
-                commands.Add($"taskkill /im \"{process}\"" + (forceKill ? " /f" : ""));
-            }
-
-            if (pkg.installation_options.PreInstallCommand != "") commands.Add(pkg.installation_options.PreInstallCommand);
-            commands.Add($"{pkg.Manager.Properties.ExecutableFriendlyName} {string.Join(' ', param)}");
-            if (pkg.installation_options.PostInstallCommand != "") commands.Add(pkg.installation_options.PostInstallCommand);
-        }
+        var plan = BundleInstallScript.Plan(
+            PackageBundlesLoader.Instance.Packages, Settings.Get(Settings.K.KillProcessesThatRefuseToDie));
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        await File.WriteAllTextAsync(path, GenerateScript(names, commands));
-        return names.Count;
+        await File.WriteAllTextAsync(path, GenerateScript(plan));
+        return plan.Names.Count;
     }
 
-    private static string GenerateScript(IReadOnlyList<string> names, IReadOnlyList<string> commands)
+    private static string GenerateScript(BundleInstallScriptPlan plan)
     {
-        string list = string.Join('\n', names.Select(x => $"Write-Host {CoreTools.EscapePowerShellSingleQuoted($"  - {x}")}"));
-        string commandArray = string.Join(",\n    ", commands.Select(x => $"'{x.Replace("'", "''")}'"));
+        string unsupportedHead = BundleInstallScript.ManualInstallBlock(plan, afterRunning: false);
+        string unsupportedTail = BundleInstallScript.ManualInstallBlock(plan, afterRunning: true);
+        string list = string.Join('\n', plan.Names.Select(x => $"Write-Host {CoreTools.EscapePowerShellSingleQuoted($"  - {x}")}"));
+        string commandArray = string.Join(",\n    ", plan.Commands.Select(x => $"'{CoreTools.EscapePowerShellSingleQuotedContent(x)}'"));
         return $$"""
             Clear-Host
             Write-Host ""
@@ -295,6 +277,7 @@ internal static class TuiBundleService
             Write-Host "This script will attempt to install the following packages:"
             {{list}}
             Write-Host ""
+            {{unsupportedHead}}
             if ($args[0] -ne "/DisablePausePrompts") { pause }
             Clear-Host
 
@@ -307,6 +290,7 @@ internal static class TuiBundleService
             )
 
             foreach ($command in $commands) {
+                {{BundleInstallScript.RefreshPathCommand}}
                 Write-Host "Running: $command" -ForegroundColor Yellow
                 cmd.exe /C $command
                 if ($LASTEXITCODE -eq 0) {
@@ -321,6 +305,7 @@ internal static class TuiBundleService
             }
 
             Write-Host "Total commands run: $commands_run  Successful: $success_count  Failed: $failure_count"
+            {{unsupportedTail}}
             if ($args[0] -ne "/DisablePausePrompts") { pause }
             exit $failure_count
             """;
