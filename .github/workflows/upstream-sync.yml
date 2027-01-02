@@ -93,7 +93,12 @@ jobs:
           CONFLICTS: ${{ steps.merge.outputs.conflicts }}
         run: |
           set -euo pipefail
-          existing="$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number // empty')"
+          # 仓库关闭了 Issues 时 gh issue 会直接失败；冲突信息仍写入 sync-status 供应用提示
+          if ! existing="$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number // empty' 2>/dev/null)"; then
+            echo "::warning::无法访问 Issues（仓库可能已关闭 Issues），跳过冲突 Issue 创建；冲突信息已写入 sync-status。"
+            echo "issueUrl=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           body=$(cat <<EOF
           自动合并上游 ${TAG} 失败，fork 停留在旧版本。
 
@@ -113,6 +118,7 @@ jobs:
             gh issue comment "$existing" --body "$body"
             echo "issueUrl=$(gh issue view "$existing" --json url --jq .url)" >> "$GITHUB_OUTPUT"
           else
+            gh label create upstream-sync --color d93f0b --description "上游同步冲突" >/dev/null 2>&1 || true
             url="$(gh issue create --title "上游同步冲突：${TAG}" --label upstream-sync --body "$body")"
             echo "issueUrl=$url" >> "$GITHUB_OUTPUT"
           fi
