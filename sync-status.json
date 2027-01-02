@@ -1,7 +1,7 @@
 {
-  "upstreamTag": "v2027.1.0",
-  "merged": true,
   "conflicts": "",
-  "issueUrl": "",
-  "updatedAt": "2027-01-02T02:48:51Z"
+  "merged": false,
+  "updatedAt": "2027-01-02T02:49:51Z",
+  "upstreamTag": "2027.1.0.28",
+  "issueUrl": "https://github.com/luqin2007/UniGetUI/actions/runs/53237946497"
 }
